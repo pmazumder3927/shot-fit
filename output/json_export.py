@@ -45,6 +45,7 @@ class TrajectoryExporter:
         analysis: Optional[TrajectoryAnalysis] = None,
         ball_diameter_m: float = 0.14986,
         tag_size_m: float = 0.1651,
+        slowmo_factor: float = 1.0,
     ) -> None:
         """Export trajectory data to JSON file.
 
@@ -55,6 +56,7 @@ class TrajectoryExporter:
             analysis: Optional trajectory analysis
             ball_diameter_m: Ball diameter in meters
             tag_size_m: AprilTag size in meters
+            slowmo_factor: Slow-motion factor (recording FPS / playback FPS)
         """
         data = self._build_export_data(
             session=session,
@@ -62,6 +64,7 @@ class TrajectoryExporter:
             analysis=analysis,
             ball_diameter_m=ball_diameter_m,
             tag_size_m=tag_size_m,
+            slowmo_factor=slowmo_factor,
         )
 
         output_path = Path(output_path)
@@ -107,13 +110,14 @@ class TrajectoryExporter:
         analysis: Optional[TrajectoryAnalysis],
         ball_diameter_m: float,
         tag_size_m: float,
+        slowmo_factor: float = 1.0,
     ) -> Dict[str, Any]:
         """Build the export data structure."""
         data: Dict[str, Any] = {
             "metadata": self._build_metadata(
-                session, ball_diameter_m, tag_size_m
+                session, ball_diameter_m, tag_size_m, slowmo_factor
             ),
-            "raw_detections": self._build_detections(session),
+            "raw_detections": self._build_detections(session, slowmo_factor),
         }
 
         if fitted_trajectory is not None:
@@ -133,12 +137,13 @@ class TrajectoryExporter:
         session: TrackingSession,
         ball_diameter_m: float,
         tag_size_m: float,
+        slowmo_factor: float = 1.0,
     ) -> Dict[str, Any]:
         """Build metadata section."""
         valid_count = len(session.valid_positions)
         total_count = len(session.results)
 
-        return {
+        metadata = {
             "video_file": session.video_path,
             "fps": session.fps,
             "total_frames": session.total_frames,
@@ -150,16 +155,26 @@ class TrajectoryExporter:
             "export_timestamp": datetime.now().isoformat(),
         }
 
-    def _build_detections(self, session: TrackingSession) -> list:
+        if slowmo_factor != 1.0:
+            metadata["slowmo_factor"] = slowmo_factor
+            metadata["effective_fps"] = session.fps * slowmo_factor
+
+        return metadata
+
+    def _build_detections(
+        self, session: TrackingSession, slowmo_factor: float = 1.0
+    ) -> list:
         """Build raw detections array."""
         detections = []
 
         for result in session.results:
             if result.position_valid and result.position_3d is not None:
+                # Apply slow-mo correction: real_time = playback_time / slowmo_factor
+                real_time = result.time_s / slowmo_factor
                 detections.append(
                     {
                         "frame": result.frame_number,
-                        "time_s": round(result.time_s, 6),
+                        "time_s": round(real_time, 6),
                         "position_m": [
                             round(x, 6) for x in result.position_3d.position
                         ],

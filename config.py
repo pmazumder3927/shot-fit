@@ -72,6 +72,12 @@ class PhysicsConfig:
     # Maximum residual for outlier rejection (meters)
     max_residual_m: float = 0.1
 
+    # Slow-motion factor: recording_fps / playback_fps
+    # For normal speed video, this is 1.0
+    # For 240fps recorded at 30fps playback, this is 8.0
+    # Time is divided by this factor before fitting: real_time = playback_time / slowmo_factor
+    slowmo_factor: float = 1.0
+
 
 @dataclass
 class TrackingConfig:

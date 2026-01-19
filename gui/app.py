@@ -37,6 +37,7 @@ from tracking.tracker import BallTracker, TrackingSession
 from physics.parabola import ParabolaFitter, FittedTrajectory
 from physics.trajectory import TrajectoryAnalyzer, TrajectoryAnalysis
 from output.json_export import TrajectoryExporter
+from utils.video_metadata import detect_slowmo_factor
 
 
 class ProcessingWorker(QThread):
@@ -266,6 +267,17 @@ class MainWindow(QMainWindow):
         # Update frame range controls in parameter panel
         self._param_panel.set_video_frame_count(frame_count)
 
+        # Auto-detect slow-motion factor
+        slowmo_factor, detection_method = detect_slowmo_factor(path)
+        if slowmo_factor > 1.1:
+            self._param_panel.set_slowmo_factor(slowmo_factor)
+            self._log_panel.success(f"  Detected slow-mo: {slowmo_factor:.1f}x")
+            if detection_method:
+                self._log_panel.debug(f"    ({detection_method})")
+        else:
+            # Reset to 1.0 for non-slow-mo videos
+            self._param_panel.set_slowmo_factor(1.0)
+
         # Set frame processor for live preview
         self._video_player.set_frame_processor(self._process_frame_preview)
 
@@ -309,7 +321,9 @@ class MainWindow(QMainWindow):
         """Handle frame change."""
         # Update 3D view current time marker and highlight current detection
         if self._trajectory is not None and self._video_player.fps > 0:
-            time = frame_idx / self._video_player.fps
+            # Apply slow-mo correction: real_time = playback_time / slowmo_factor
+            slowmo_factor = self._param_panel.config.physics.slowmo_factor
+            time = (frame_idx / self._video_player.fps) / slowmo_factor
             self._trajectory_3d.set_current_time(time)
 
         # Highlight the corresponding point in 3D view
@@ -483,6 +497,14 @@ class MainWindow(QMainWindow):
         config = self._param_panel.config
         fitter = ParabolaFitter(config.physics)
 
+        # Apply slow-mo correction to timestamps
+        # real_time = playback_time / slowmo_factor
+        slowmo_factor = config.physics.slowmo_factor
+        times = session.times / slowmo_factor
+
+        if slowmo_factor != 1.0:
+            self._log_panel.info(f"  Slow-mo factor: {slowmo_factor}x (scaling timestamps)")
+
         # Check if gravity alignment is enabled
         auto_align = self._worker.auto_align_gravity if self._worker else True
         positions_for_display = session.positions
@@ -490,7 +512,7 @@ class MainWindow(QMainWindow):
         if auto_align:
             # Use gravity-aligned fitting
             result = fitter.fit_with_gravity_alignment(
-                session.times,
+                times,
                 session.positions,
                 session.confidences,
             )
@@ -519,7 +541,7 @@ class MainWindow(QMainWindow):
             # Use standard fitting
             self._gravity_rotation = None
             self._trajectory = fitter.fit_with_outlier_rejection(
-                session.times,
+                times,
                 session.positions,
                 session.confidences,
             )
@@ -660,6 +682,7 @@ class MainWindow(QMainWindow):
                     self._analysis,
                     ball_diameter_m=config.ball.diameter_m,
                     tag_size_m=config.apriltag.tag_size_m,
+                    slowmo_factor=config.physics.slowmo_factor,
                 )
                 self._log_panel.success(f"Exported to: {path}")
             except Exception as e:

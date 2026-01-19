@@ -388,6 +388,26 @@ class ParameterPanel(QWidget):
         """Add physics settings section."""
         section = CollapsibleSection("Physics & Fitting")
 
+        # Slow-mo factor (at top since it's critical for slow-mo videos)
+        row = ParameterRow("Slow-Mo Factor", "Recording FPS / Playback FPS")
+        self._slowmo_factor = QDoubleSpinBox()
+        self._slowmo_factor.setRange(1.0, 32.0)
+        self._slowmo_factor.setSingleStep(0.5)
+        self._slowmo_factor.setValue(self._config.physics.slowmo_factor)
+        self._slowmo_factor.setToolTip(
+            "For slow-motion video: recording FPS / playback FPS\n"
+            "e.g., 240fps recorded, 30fps playback = 8.0\n"
+            "For normal speed video, use 1.0"
+        )
+        self._slowmo_factor.valueChanged.connect(self._on_param_changed)
+        row.add_control(self._slowmo_factor)
+        section.add_widget(row)
+
+        # Common slow-mo presets
+        slowmo_info = QLabel("Common: 120/30=4, 240/30=8, 480/60=8")
+        slowmo_info.setStyleSheet(f"color: {COLORS['text_muted']}; font-size: 10px;")
+        section.add_widget(slowmo_info)
+
         # Gravity
         row = ParameterRow("Gravity", "Gravitational acceleration")
         self._gravity = QDoubleSpinBox()
@@ -574,6 +594,7 @@ class ParameterPanel(QWidget):
         self._config.physics.gravity = self._gravity.value()
         self._config.physics.fix_gravity = self._fix_gravity.isChecked()
         self._config.physics.min_points_for_fit = self._min_points.value()
+        self._config.physics.slowmo_factor = self._slowmo_factor.value()
 
     @property
     def config(self) -> Config:
@@ -640,6 +661,22 @@ class ParameterPanel(QWidget):
         self._start_frame.setMaximum(max(0, frame_count - 1))
         self._end_frame.setMaximum(frame_count - 1)
         self._update_range_info()
+
+    def set_slowmo_factor(self, factor: float) -> None:
+        """Set the slow-motion factor programmatically.
+
+        Args:
+            factor: Slow-motion factor (recording_fps / playback_fps)
+        """
+        # Round to nearest 0.5 for cleaner values
+        factor = round(factor * 2) / 2
+        factor = max(1.0, min(32.0, factor))  # Clamp to valid range
+        self._slowmo_factor.setValue(factor)
+
+    @property
+    def slowmo_factor(self) -> float:
+        """Get the current slow-motion factor."""
+        return self._slowmo_factor.value()
 
     def set_hsv_from_color(
         self,
