@@ -405,6 +405,15 @@ class ParameterPanel(QWidget):
         self._fix_gravity.stateChanged.connect(self._on_param_changed)
         section.add_widget(self._fix_gravity)
 
+        # Auto-align gravity checkbox
+        self._auto_align_gravity = QCheckBox("Auto-align gravity from trajectory")
+        self._auto_align_gravity.setChecked(True)
+        self._auto_align_gravity.setToolTip(
+            "Detect down direction from the arc of the trajectory instead of relying on AprilTag orientation"
+        )
+        self._auto_align_gravity.stateChanged.connect(self._on_param_changed)
+        section.add_widget(self._auto_align_gravity)
+
         # Min points for fit
         row = ParameterRow("Min Points", "Minimum points for trajectory fit")
         self._min_points = QSpinBox()
@@ -596,6 +605,10 @@ class ParameterPanel(QWidget):
     @property
     def show_info(self) -> bool:
         return self._show_info.isChecked()
+
+    @property
+    def auto_align_gravity(self) -> bool:
+        return self._auto_align_gravity.isChecked()
 
     def set_calibration_path(self, path: str) -> None:
         """Set calibration path programmatically."""

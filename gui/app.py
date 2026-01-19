@@ -55,6 +55,7 @@ class ProcessingWorker(QThread):
         flip_video: bool = False,
         start_frame: int = 0,
         end_frame: int = -1,
+        auto_align_gravity: bool = True,
     ):
         super().__init__()
 
@@ -64,6 +65,7 @@ class ProcessingWorker(QThread):
         self.flip_video = flip_video
         self.start_frame = start_frame
         self.end_frame = end_frame
+        self.auto_align_gravity = auto_align_gravity
         self._cancelled = False
 
     def run(self) -> None:
@@ -120,6 +122,9 @@ class MainWindow(QMainWindow):
         self._trajectory: Optional[FittedTrajectory] = None
         self._analysis: Optional[TrajectoryAnalysis] = None
         self._worker: Optional[ProcessingWorker] = None
+        self._gravity_rotation: Optional[np.ndarray] = None  # Rotation matrix for gravity alignment
+        self._stored_tag_positions: Optional[List[np.ndarray]] = None  # Tag positions from processing
+        self._stored_tag_ids: Optional[List[int]] = None  # Tag IDs from processing
 
         # Detection cache for visualization
         self._detection_cache: Dict[int, FrameAnnotations] = {}
@@ -276,6 +281,11 @@ class MainWindow(QMainWindow):
 
     def _on_params_changed(self) -> None:
         """Handle parameter change."""
+        # Clear cache FIRST to force re-detection with new params
+        # (must happen before set_flip_video which triggers a re-seek)
+        self._detection_cache.clear()
+        self._trajectory_history.clear()
+
         # Update video player visualization settings
         self._video_player.set_flip_video(self._param_panel.flip_video)
         self._video_player.set_show_ball(self._param_panel.show_ball)
@@ -283,16 +293,11 @@ class MainWindow(QMainWindow):
         self._video_player.set_show_trajectory(self._param_panel.show_trajectory)
         self._video_player.set_show_info_overlay(self._param_panel.show_info)
 
-        # Clear cache to force re-detection with new params
-        self._detection_cache.clear()
-        self._trajectory_history.clear()
-
         # Update detection tuner with new config
         self._detection_tuner.set_config(self._param_panel.config.ball)
 
-        # Update tag positions in 3D view (for tag up axis changes)
-        if self._session is not None:
-            self._update_tag_3d_positions()
+        # Note: Don't re-compute tag positions here - they were computed during processing
+        # and stored along with the gravity rotation. Re-computing would cause mismatch.
 
         # Refresh display
         self._video_player.refresh_display()
@@ -429,6 +434,7 @@ class MainWindow(QMainWindow):
             flip_video=self._param_panel.flip_video,
             start_frame=start_frame,
             end_frame=end_frame,
+            auto_align_gravity=self._param_panel.auto_align_gravity,
         )
 
         self._worker.progress.connect(self._on_processing_progress)
@@ -474,16 +480,45 @@ class MainWindow(QMainWindow):
         config = self._param_panel.config
         fitter = ParabolaFitter(config.physics)
 
-        self._trajectory = fitter.fit_with_outlier_rejection(
-            session.times,
-            session.positions,
-            session.confidences,
-        )
+        # Check if gravity alignment is enabled
+        auto_align = self._worker.auto_align_gravity if self._worker else True
+        positions_for_display = session.positions
 
-        if self._trajectory is None:
-            self._status_widget.finish_processing(False, "Fitting failed")
-            self._log_panel.error("Trajectory fitting failed")
-            return
+        if auto_align:
+            # Use gravity-aligned fitting
+            result = fitter.fit_with_gravity_alignment(
+                session.times,
+                session.positions,
+                session.confidences,
+            )
+
+            if result is None:
+                self._status_widget.finish_processing(False, "Fitting failed")
+                self._log_panel.error("Trajectory fitting failed")
+                return
+
+            self._trajectory, rotated_positions, rotation_matrix = result
+            positions_for_display = rotated_positions
+            self._gravity_rotation = rotation_matrix
+
+            # Log detected gravity direction
+            grav_dir = self._trajectory.gravity_direction
+            self._log_panel.info(
+                f"  Detected gravity direction: ({grav_dir[0]:.3f}, {grav_dir[1]:.3f}, {grav_dir[2]:.3f})"
+            )
+        else:
+            # Use standard fitting
+            self._gravity_rotation = None
+            self._trajectory = fitter.fit_with_outlier_rejection(
+                session.times,
+                session.positions,
+                session.confidences,
+            )
+
+            if self._trajectory is None:
+                self._status_widget.finish_processing(False, "Fitting failed")
+                self._log_panel.error("Trajectory fitting failed")
+                return
 
         self._log_panel.info(f"  R² = {self._trajectory.r_squared:.6f}")
         self._log_panel.info(f"  RMS = {self._trajectory.residual_rms * 1000:.2f} mm")
@@ -496,9 +531,9 @@ class MainWindow(QMainWindow):
         self._log_panel.info(f"  Launch speed = {self._analysis.launch_speed_mps:.2f} m/s")
         self._log_panel.info(f"  Launch angle = {self._analysis.launch_angle_deg:.1f}°")
 
-        # Update visualizations
+        # Update visualizations with (possibly rotated) positions
         self._trajectory_3d.set_raw_positions(
-            session.positions, session.confidences, session.frame_indices
+            positions_for_display, session.confidences, session.frame_indices
         )
         self._trajectory_3d.set_fitted_trajectory(self._trajectory)
 
@@ -519,8 +554,20 @@ class MainWindow(QMainWindow):
         self._status_widget.finish_processing(False, "Error")
         self._log_panel.hide_progress()
 
-    def _update_tag_3d_positions(self) -> None:
-        """Update AprilTag positions in 3D view."""
+    def _update_tag_3d_positions(self, force_recompute: bool = False) -> None:
+        """Update AprilTag positions in 3D view.
+
+        Args:
+            force_recompute: If True, re-detect tags from video. If False, use stored positions.
+        """
+        # Use stored positions if available and not forcing recompute
+        if not force_recompute and self._stored_tag_positions is not None:
+            self._trajectory_3d.set_tag_positions(
+                self._stored_tag_positions,
+                self._stored_tag_ids
+            )
+            return
+
         if self._video_player.video_path is None or self._calibration is None:
             return
 
@@ -533,8 +580,9 @@ class MainWindow(QMainWindow):
             if not ret:
                 return
 
-            # Apply flip if enabled
-            if self._param_panel.flip_video:
+            # Apply flip if enabled (use worker setting if available, else panel)
+            flip_video = self._worker.flip_video if self._worker else self._param_panel.flip_video
+            if flip_video:
                 frame = cv2.flip(frame, -1)
 
             # Detect tags and compute world pose
@@ -544,17 +592,31 @@ class MainWindow(QMainWindow):
 
             if not detections:
                 self._log_panel.debug("No AprilTags detected for 3D visualization")
+                self._stored_tag_positions = None
+                self._stored_tag_ids = None
                 return
 
             world_pose = tag_detector.compute_world_pose(detections)
 
             if world_pose and world_pose.tag_positions:
+                tag_positions = list(world_pose.tag_positions)
+
+                # Apply gravity rotation if present
+                if self._gravity_rotation is not None:
+                    tag_positions = [
+                        self._gravity_rotation @ pos for pos in tag_positions
+                    ]
+
+                # Store for later use
+                self._stored_tag_positions = tag_positions
+                self._stored_tag_ids = world_pose.tag_ids
+
                 self._trajectory_3d.set_tag_positions(
-                    world_pose.tag_positions,
+                    tag_positions,
                     world_pose.tag_ids
                 )
                 self._log_panel.info(
-                    f"  Tags in 3D view: {len(world_pose.tag_positions)} "
+                    f"  Tags in 3D view: {len(tag_positions)} "
                     f"(IDs: {world_pose.tag_ids})"
                 )
 

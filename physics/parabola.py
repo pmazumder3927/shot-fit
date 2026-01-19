@@ -1,12 +1,16 @@
 """3D parabolic trajectory fitting using least squares."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
 import numpy as np
 from scipy.optimize import curve_fit
 
 from config import PhysicsConfig, DEFAULT_CONFIG
+
+
+def _default_gravity_direction():
+    return np.array([0.0, 0.0, -1.0])
 
 
 @dataclass
@@ -28,6 +32,10 @@ class FittedTrajectory:
     # Fit metadata
     num_points: int
     time_range: Tuple[float, float]  # (t_min, t_max)
+
+    # Gravity direction (unit vector pointing in direction of gravity)
+    # Default is [0, 0, -1] (down in standard coordinates)
+    gravity_direction: np.ndarray = field(default_factory=_default_gravity_direction)
 
     def position_at_time(self, t: float) -> np.ndarray:
         """Get position at a given time.
@@ -352,3 +360,175 @@ class ParabolaFitter:
             return 1.0 if ss_res == 0 else 0.0
 
         return 1.0 - ss_res / ss_tot
+
+    def detect_gravity_direction(
+        self,
+        times: np.ndarray,
+        positions: np.ndarray,
+        weights: Optional[np.ndarray] = None,
+    ) -> Optional[Tuple[np.ndarray, float]]:
+        """Detect the gravity direction from trajectory data.
+
+        Fits a general 3D parabola: p(t) = p0 + v0*t + 0.5*a*t^2
+        where a is the acceleration (gravity) vector.
+
+        Args:
+            times: Array of timestamps
+            positions: Nx3 array of positions
+            weights: Optional weights
+
+        Returns:
+            (gravity_direction, gravity_magnitude) or None if failed
+            gravity_direction is a unit vector pointing "down"
+        """
+        times = np.array(times).flatten()
+        positions = np.array(positions).reshape(-1, 3)
+
+        if len(times) < 4:  # Need at least 4 points for 3D parabola
+            return None
+
+        # Normalize times
+        t0 = times[0]
+        t_norm = times - t0
+
+        try:
+            # Fit each axis with quadratic: coord = c0 + c1*t + c2*t^2
+            # where c2 = 0.5 * acceleration
+            accelerations = []
+
+            for axis in range(3):
+                coord = positions[:, axis]
+
+                # Build design matrix [1, t, t^2]
+                A = np.column_stack([np.ones_like(t_norm), t_norm, t_norm**2])
+
+                if weights is not None:
+                    W = np.diag(weights)
+                    A = W @ A
+                    coord = W @ coord
+
+                params, _, _, _ = np.linalg.lstsq(A, coord, rcond=None)
+                # params[2] is coefficient of t^2, so acceleration = 2 * params[2]
+                accelerations.append(2 * params[2])
+
+            accel = np.array(accelerations)
+            magnitude = np.linalg.norm(accel)
+
+            if magnitude < 0.1:  # Too small to be meaningful
+                return None
+
+            # Gravity direction is the direction of acceleration (pointing down)
+            direction = accel / magnitude
+
+            return direction, magnitude
+
+        except np.linalg.LinAlgError:
+            return None
+
+    def fit_with_gravity_alignment(
+        self,
+        times: np.ndarray,
+        positions: np.ndarray,
+        weights: Optional[np.ndarray] = None,
+        max_iterations: int = 5,
+    ) -> Optional[Tuple[FittedTrajectory, np.ndarray, np.ndarray]]:
+        """Fit trajectory with automatic gravity direction detection and alignment.
+
+        This method:
+        1. Detects the gravity direction from the trajectory
+        2. Rotates positions so gravity points down (-Z)
+        3. Fits the standard trajectory model
+        4. Returns the fitted trajectory plus rotation info
+
+        Args:
+            times: Array of timestamps
+            positions: Nx3 array of positions
+            weights: Optional weights
+            max_iterations: Max outlier rejection iterations
+
+        Returns:
+            (fitted_trajectory, rotated_positions, rotation_matrix) or None
+            - rotated_positions: positions rotated so gravity is -Z
+            - rotation_matrix: 3x3 matrix that was applied
+        """
+        times = np.array(times).flatten()
+        positions = np.array(positions).reshape(-1, 3)
+
+        # Detect gravity direction
+        result = self.detect_gravity_direction(times, positions, weights)
+        if result is None:
+            # Fall back to standard fitting
+            traj = self.fit_with_outlier_rejection(times, positions, weights, max_iterations)
+            if traj is None:
+                return None
+            return traj, positions.copy(), np.eye(3)
+
+        detected_gravity_dir, gravity_magnitude = result
+
+        # Compute rotation to align detected gravity with -Z (down)
+        target_down = np.array([0.0, 0.0, -1.0])
+        rotation_matrix = self._rotation_matrix_from_vectors(detected_gravity_dir, target_down)
+
+        # Rotate all positions
+        rotated_positions = (rotation_matrix @ positions.T).T
+
+        # Fit using the rotated positions
+        trajectory = self.fit_with_outlier_rejection(
+            times, rotated_positions, weights, max_iterations
+        )
+
+        if trajectory is None:
+            return None
+
+        # Store the detected gravity direction in the trajectory
+        trajectory.gravity_direction = detected_gravity_dir
+
+        return trajectory, rotated_positions, rotation_matrix
+
+    def _rotation_matrix_from_vectors(
+        self,
+        vec_from: np.ndarray,
+        vec_to: np.ndarray,
+    ) -> np.ndarray:
+        """Compute rotation matrix that rotates vec_from to vec_to.
+
+        Uses Rodrigues' rotation formula.
+
+        Args:
+            vec_from: Source vector (will be normalized)
+            vec_to: Target vector (will be normalized)
+
+        Returns:
+            3x3 rotation matrix
+        """
+        a = vec_from / np.linalg.norm(vec_from)
+        b = vec_to / np.linalg.norm(vec_to)
+
+        # Check if vectors are parallel
+        dot = np.dot(a, b)
+        if dot > 0.9999:
+            return np.eye(3)
+        if dot < -0.9999:
+            # Vectors are opposite - rotate 180 degrees around any perpendicular axis
+            # Find a perpendicular vector
+            if abs(a[0]) < 0.9:
+                perp = np.cross(a, np.array([1, 0, 0]))
+            else:
+                perp = np.cross(a, np.array([0, 1, 0]))
+            perp = perp / np.linalg.norm(perp)
+            # 180 degree rotation around perp
+            return 2 * np.outer(perp, perp) - np.eye(3)
+
+        # Rodrigues' formula
+        v = np.cross(a, b)
+        s = np.linalg.norm(v)
+        c = dot
+
+        vx = np.array([
+            [0, -v[2], v[1]],
+            [v[2], 0, -v[0]],
+            [-v[1], v[0], 0]
+        ])
+
+        R = np.eye(3) + vx + vx @ vx * ((1 - c) / (s * s))
+        return R
