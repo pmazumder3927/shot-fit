@@ -67,6 +67,11 @@ class TrackingSession:
             [r.position_3d.confidence for r in self.valid_positions]
         )
 
+    @property
+    def frame_indices(self) -> np.ndarray:
+        """Get array of frame indices for valid positions."""
+        return np.array([r.frame_number for r in self.valid_positions])
+
 
 class BallTracker:
     """Track ball through video frames and reconstruct 3D trajectory."""
@@ -101,6 +106,7 @@ class BallTracker:
         video_path: str | Path,
         ball_diameter_m: float,
         progress_callback: Optional[Callable[[int, int], None]] = None,
+        flip_video: bool = False,
     ) -> TrackingSession:
         """Process a video file and track the ball.
 
@@ -108,6 +114,7 @@ class BallTracker:
             video_path: Path to input video file
             ball_diameter_m: Real-world ball diameter in meters
             progress_callback: Optional callback(current_frame, total_frames)
+            flip_video: Whether to flip video 180 degrees
 
         Returns:
             TrackingSession with all results
@@ -143,6 +150,10 @@ class BallTracker:
                 ret, frame = cap.read()
                 if not ret:
                     break
+
+                # Apply flip if needed
+                if flip_video:
+                    frame = cv2.flip(frame, -1)
 
                 # Process frame
                 result = self.process_frame(frame, frame_number, fps)

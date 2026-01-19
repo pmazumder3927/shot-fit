@@ -52,12 +52,14 @@ class ProcessingWorker(QThread):
         video_path: str,
         calibration: CameraCalibration,
         config: Config,
+        flip_video: bool = False,
     ):
         super().__init__()
 
         self.video_path = video_path
         self.calibration = calibration
         self.config = config
+        self.flip_video = flip_video
         self._cancelled = False
 
     def run(self) -> None:
@@ -85,6 +87,7 @@ class ProcessingWorker(QThread):
                 self.video_path,
                 self.config.ball.diameter_m,
                 progress_callback=progress_callback,
+                flip_video=self.flip_video,
             )
 
             if not self._cancelled:
@@ -278,15 +281,22 @@ class MainWindow(QMainWindow):
         # Update detection tuner with new config
         self._detection_tuner.set_config(self._param_panel.config.ball)
 
+        # Update tag positions in 3D view (for tag up axis changes)
+        if self._session is not None:
+            self._update_tag_3d_positions()
+
         # Refresh display
         self._video_player.refresh_display()
 
     def _on_frame_changed(self, frame_idx: int) -> None:
         """Handle frame change."""
-        # Update 3D view current time marker
+        # Update 3D view current time marker and highlight current detection
         if self._trajectory is not None and self._video_player.fps > 0:
             time = frame_idx / self._video_player.fps
             self._trajectory_3d.set_current_time(time)
+
+        # Highlight the corresponding point in 3D view
+        self._trajectory_3d.highlight_frame(frame_idx)
 
         # Update detection tuner with current frame
         current_frame = self._video_player.current_frame
@@ -400,6 +410,7 @@ class MainWindow(QMainWindow):
             self._video_player.video_path,
             self._calibration,
             self._param_panel.config,
+            flip_video=self._param_panel.flip_video,
         )
 
         self._worker.progress.connect(self._on_processing_progress)
@@ -469,9 +480,12 @@ class MainWindow(QMainWindow):
 
         # Update visualizations
         self._trajectory_3d.set_raw_positions(
-            session.positions, session.confidences
+            session.positions, session.confidences, session.frame_indices
         )
         self._trajectory_3d.set_fitted_trajectory(self._trajectory)
+
+        # Get tag positions for 3D visualization
+        self._update_tag_3d_positions()
 
         self._results_panel.set_results(self._trajectory, self._analysis)
 
@@ -486,6 +500,48 @@ class MainWindow(QMainWindow):
         self._log_panel.error(f"Processing error: {error_msg}")
         self._status_widget.finish_processing(False, "Error")
         self._log_panel.hide_progress()
+
+    def _update_tag_3d_positions(self) -> None:
+        """Update AprilTag positions in 3D view."""
+        if self._video_player.video_path is None or self._calibration is None:
+            return
+
+        try:
+            # Read first frame to detect tags
+            cap = cv2.VideoCapture(self._video_player.video_path)
+            ret, frame = cap.read()
+            cap.release()
+
+            if not ret:
+                return
+
+            # Apply flip if enabled
+            if self._param_panel.flip_video:
+                frame = cv2.flip(frame, -1)
+
+            # Detect tags and compute world pose
+            config = self._param_panel.config
+            tag_detector = AprilTagDetector(self._calibration, config.apriltag)
+            detections = tag_detector.detect(frame)
+
+            if not detections:
+                self._log_panel.debug("No AprilTags detected for 3D visualization")
+                return
+
+            world_pose = tag_detector.compute_world_pose(detections)
+
+            if world_pose and world_pose.tag_positions:
+                self._trajectory_3d.set_tag_positions(
+                    world_pose.tag_positions,
+                    world_pose.tag_ids
+                )
+                self._log_panel.info(
+                    f"  Tags in 3D view: {len(world_pose.tag_positions)} "
+                    f"(IDs: {world_pose.tag_ids})"
+                )
+
+        except Exception as e:
+            self._log_panel.debug(f"Failed to get tag positions: {e}")
 
     def _export_results(self, path: str) -> None:
         """Export results to file."""
@@ -531,10 +587,15 @@ class MainWindow(QMainWindow):
             writer = cv2.VideoWriter(output_path, fourcc, fps, (width, height))
 
             frame_idx = 0
+            flip_video = self._param_panel.flip_video
             while True:
                 ret, frame = cap.read()
                 if not ret:
                     break
+
+                # Apply flip if needed
+                if flip_video:
+                    frame = cv2.flip(frame, -1)
 
                 # Get annotations
                 annotations = self._detection_cache.get(frame_idx)

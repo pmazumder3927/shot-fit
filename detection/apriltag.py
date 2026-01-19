@@ -34,6 +34,7 @@ class WorldPose:
     translation: np.ndarray  # Translation vector (camera position in world)
     num_tags_used: int  # Number of tags used for averaging
     tag_ids: List[int]  # IDs of tags used
+    tag_positions: Optional[List[np.ndarray]] = None  # Tag positions in world coords
 
     def camera_to_world(self, point_camera: np.ndarray) -> np.ndarray:
         """Transform a point from camera frame to world frame.
@@ -60,6 +61,69 @@ class WorldPose:
         """
         point_world = np.array(point_world).flatten()
         return self.rotation_matrix @ point_world + self.translation
+
+
+def get_tag_orientation_matrix(tag_up_axis: str) -> np.ndarray:
+    """Get rotation matrix to reorient tag frame based on which axis is "up".
+
+    The AprilTag local frame has:
+    - X: pointing right along the tag
+    - Y: pointing up along the tag (toward the top of the tag pattern)
+    - Z: pointing out of the tag face (toward the camera when viewed normally)
+
+    This function returns a rotation matrix R such that when applied to the
+    tag frame, the specified axis becomes aligned with world +Z (up).
+
+    Args:
+        tag_up_axis: Which tag axis is up. Options:
+            "+z": Tag face up (lying flat, facing ceiling) - Z -> Z
+            "-z": Tag face down (lying flat, facing floor) - -Z -> Z
+            "+y": Tag top up (mounted on wall, right-side up) - Y -> Z
+            "-y": Tag top down (mounted on wall, upside down) - -Y -> Z
+            "+x": Tag right up (mounted on wall, rotated 90° CW) - X -> Z
+            "-x": Tag right down (mounted on wall, rotated 90° CCW) - -X -> Z
+
+    Returns:
+        3x3 rotation matrix to apply to tag poses
+    """
+    # Define rotations that map the specified tag axis to +Z
+    # These are rotations applied to the tag's local coordinate system
+    rotations = {
+        # Tag face pointing up - no rotation needed
+        "+z": np.eye(3),
+        # Tag face pointing down - rotate 180° around X
+        "-z": np.array([
+            [1, 0, 0],
+            [0, -1, 0],
+            [0, 0, -1]
+        ], dtype=float),
+        # Tag top pointing up - rotate -90° around X (Y -> Z)
+        "+y": np.array([
+            [1, 0, 0],
+            [0, 0, -1],
+            [0, 1, 0]
+        ], dtype=float),
+        # Tag top pointing down - rotate 90° around X (-Y -> Z)
+        "-y": np.array([
+            [1, 0, 0],
+            [0, 0, 1],
+            [0, -1, 0]
+        ], dtype=float),
+        # Tag right pointing up - rotate 90° around Y (X -> Z)
+        "+x": np.array([
+            [0, 0, 1],
+            [0, 1, 0],
+            [-1, 0, 0]
+        ], dtype=float),
+        # Tag right pointing down - rotate -90° around Y (-X -> Z)
+        "-x": np.array([
+            [0, 0, -1],
+            [0, 1, 0],
+            [1, 0, 0]
+        ], dtype=float),
+    }
+
+    return rotations.get(tag_up_axis.lower(), np.eye(3))
 
 
 class AprilTagDetector:
@@ -157,6 +221,9 @@ class AprilTagDetector:
         All tags are assumed to lie in the same plane (Z=0 in world coordinates).
         The world origin is at the averaged position of all tag centers.
 
+        The tag_up_axis configuration controls which tag axis is treated as "up"
+        in the world coordinate system.
+
         Args:
             detections: List of tag detections with pose information
 
@@ -171,36 +238,67 @@ class AprilTagDetector:
         if not valid_detections:
             return None
 
+        # Get orientation correction matrix based on config
+        orientation_correction = get_tag_orientation_matrix(self.config.tag_up_axis)
+
+        # Apply orientation correction to all rotations
+        corrected_rotations = []
+        corrected_translations = []
+        tag_positions_world = []
+
+        for det in valid_detections:
+            # Original pose: R_tag @ p_tag + t = p_camera
+            # We want: R_world @ p_world + t = p_camera
+            # Where p_world = orientation_correction @ p_tag
+            # So: R_world = R_tag @ orientation_correction.T
+            corrected_R = det.rotation_matrix @ orientation_correction.T
+            corrected_rotations.append(corrected_R)
+            corrected_translations.append(det.translation)
+
+            # Tag position in world coords (origin of tag frame transformed)
+            # The tag is at the origin in its local frame, so its world position
+            # is found by inverting the camera pose
+            # p_world = R^T @ (p_camera - t), where p_camera = 0 for the tag origin
+            # Actually, the tag center in camera frame is at det.translation
+            # So the camera is at world position: R^T @ (-t) = -R^T @ t
+            # And the tag is at world origin... but we want tag positions relative
+            # to the averaged world origin.
+            tag_positions_world.append(det.translation.copy())
+
         if len(valid_detections) == 1:
             # Single tag - use its pose directly
-            det = valid_detections[0]
             return WorldPose(
-                rotation_matrix=det.rotation_matrix,
-                translation=det.translation,
+                rotation_matrix=corrected_rotations[0],
+                translation=corrected_translations[0],
                 num_tags_used=1,
-                tag_ids=[det.tag_id],
+                tag_ids=[valid_detections[0].tag_id],
+                tag_positions=[np.array([0.0, 0.0, 0.0])],  # Single tag at origin
             )
 
         # Multiple tags - average the poses
-        # We'll average the rotation using quaternions and average translations
-        rotations = []
-        translations = []
+        avg_rotation = self._average_rotations(corrected_rotations)
+        avg_translation = np.mean(corrected_translations, axis=0)
 
-        for det in valid_detections:
-            rotations.append(det.rotation_matrix)
-            translations.append(det.translation)
-
-        # Average rotation matrices using SVD to ensure valid rotation
-        avg_rotation = self._average_rotations(rotations)
-
-        # Average translations
-        avg_translation = np.mean(translations, axis=0)
+        # Compute tag positions relative to the averaged world frame
+        # Each tag's position in world = R^T @ (tag_translation_camera - avg_translation)
+        # But since tag is at origin of its own frame in camera space at det.translation,
+        # we need the relative offset from avg_translation
+        tag_world_positions = []
+        for i, det in enumerate(valid_detections):
+            # Position of this tag in the averaged camera frame
+            offset_camera = det.translation - avg_translation
+            # Transform to world
+            pos_world = avg_rotation.T @ offset_camera
+            # Project to ground plane (Z=0 in corrected world frame)
+            pos_world[2] = 0
+            tag_world_positions.append(pos_world)
 
         return WorldPose(
             rotation_matrix=avg_rotation,
             translation=avg_translation,
             num_tags_used=len(valid_detections),
             tag_ids=[d.tag_id for d in valid_detections],
+            tag_positions=tag_world_positions,
         )
 
     def _average_rotations(self, rotations: List[np.ndarray]) -> np.ndarray:

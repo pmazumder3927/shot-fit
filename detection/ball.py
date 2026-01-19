@@ -80,6 +80,9 @@ class BallDetector:
         """
         self.config = config
         self._last_radius: Optional[float] = None
+        self._last_center: Optional[np.ndarray] = None
+        self._last_velocity: Optional[np.ndarray] = None
+        self._prediction_frames: int = 0  # How many frames since last detection
 
     def detect(
         self,
@@ -95,8 +98,13 @@ class BallDetector:
         Returns:
             BallDetection if found, None otherwise
         """
+        h, w = image.shape[:2]
+
+        # Apply slight Gaussian blur to reduce noise and motion blur artifacts
+        blurred = cv2.GaussianBlur(image, (5, 5), 0)
+
         # Convert to HSV
-        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
 
         # Create yellow mask
         mask = cv2.inRange(
@@ -110,8 +118,10 @@ class BallDetector:
             cv2.MORPH_ELLIPSE,
             (self.config.morph_kernel_size, self.config.morph_kernel_size),
         )
-        mask = cv2.erode(mask, kernel, iterations=1)
-        mask = cv2.dilate(mask, kernel, iterations=2)
+        # Close small gaps first, then open to remove noise
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
+        mask = cv2.dilate(mask, kernel, iterations=1)
 
         # Find contours
         contours, _ = cv2.findContours(
@@ -121,7 +131,19 @@ class BallDetector:
         )
 
         if not contours:
+            self._prediction_frames += 1
             return None
+
+        # Predict expected position based on last detection and velocity
+        predicted_center = None
+        if self._last_center is not None:
+            predicted_center = self._last_center.copy()
+            if self._last_velocity is not None and self._prediction_frames < 5:
+                # Simple linear prediction
+                predicted_center += self._last_velocity * (self._prediction_frames + 1)
+            # Clamp to image bounds
+            predicted_center[0] = np.clip(predicted_center[0], 0, w)
+            predicted_center[1] = np.clip(predicted_center[1], 0, h)
 
         # Find the best candidate
         candidates = []
@@ -153,6 +175,15 @@ class BallDetector:
                 expected_radius_px,
             )
 
+            # Boost confidence if close to predicted position
+            if predicted_center is not None:
+                dist = np.sqrt((cx - predicted_center[0])**2 + (cy - predicted_center[1])**2)
+                # If within 2x radius of prediction, boost confidence
+                max_dist = (expected_radius_px or radius) * 4
+                if dist < max_dist:
+                    proximity_bonus = 0.2 * (1 - dist / max_dist)
+                    confidence = min(1.0, confidence + proximity_bonus)
+
             candidates.append(
                 BallDetection(
                     center=np.array([cx, cy]),
@@ -163,11 +194,19 @@ class BallDetector:
             )
 
         if not candidates:
+            self._prediction_frames += 1
             return None
 
         # Return the best candidate (highest confidence)
         best = max(candidates, key=lambda d: d.confidence)
+
+        # Update tracking state
+        if self._last_center is not None:
+            self._last_velocity = best.center - self._last_center
+        self._last_center = best.center.copy()
         self._last_radius = best.radius_px
+        self._prediction_frames = 0
+
         return best
 
     def detect_all(
@@ -299,6 +338,13 @@ class BallDetector:
         """Get the last detected ball radius."""
         return self._last_radius
 
+    def reset_tracking(self) -> None:
+        """Reset tracking state for a new video."""
+        self._last_radius = None
+        self._last_center = None
+        self._last_velocity = None
+        self._prediction_frames = 0
+
     def get_mask(self, image: np.ndarray) -> np.ndarray:
         """Get the yellow color mask for debugging.
 
@@ -308,7 +354,9 @@ class BallDetector:
         Returns:
             Binary mask image
         """
-        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        # Apply same blur as detection
+        blurred = cv2.GaussianBlur(image, (5, 5), 0)
+        hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
         mask = cv2.inRange(
             hsv,
             np.array(self.config.hsv_lower),
@@ -319,8 +367,10 @@ class BallDetector:
             cv2.MORPH_ELLIPSE,
             (self.config.morph_kernel_size, self.config.morph_kernel_size),
         )
-        mask = cv2.erode(mask, kernel, iterations=1)
-        mask = cv2.dilate(mask, kernel, iterations=2)
+        # Use same morphology as detection
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel, iterations=1)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel, iterations=1)
+        mask = cv2.dilate(mask, kernel, iterations=1)
 
         return mask
 
@@ -378,8 +428,11 @@ class BallDetector:
         Returns:
             Tuple of (best detection or None, debug info)
         """
+        # Apply same blur as detection
+        blurred = cv2.GaussianBlur(image, (5, 5), 0)
+
         # Convert to HSV
-        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+        hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
 
         # Create raw HSV mask (before morphological operations)
         hsv_mask = cv2.inRange(
@@ -388,13 +441,14 @@ class BallDetector:
             np.array(self.config.hsv_upper),
         )
 
-        # Apply morphological operations
+        # Apply morphological operations (same as detect method)
         kernel = cv2.getStructuringElement(
             cv2.MORPH_ELLIPSE,
             (self.config.morph_kernel_size, self.config.morph_kernel_size),
         )
-        morphed_mask = cv2.erode(hsv_mask.copy(), kernel, iterations=1)
-        morphed_mask = cv2.dilate(morphed_mask, kernel, iterations=2)
+        morphed_mask = cv2.morphologyEx(hsv_mask.copy(), cv2.MORPH_CLOSE, kernel, iterations=1)
+        morphed_mask = cv2.morphologyEx(morphed_mask, cv2.MORPH_OPEN, kernel, iterations=1)
+        morphed_mask = cv2.dilate(morphed_mask, kernel, iterations=1)
 
         # Initialize debug info
         debug_info = DetectionDebugInfo(

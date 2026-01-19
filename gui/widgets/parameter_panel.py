@@ -363,6 +363,22 @@ class ParameterPanel(QWidget):
         row.add_control(self._min_margin)
         section.add_widget(row)
 
+        # Tag up axis (orientation)
+        row = ParameterRow("Tag Up Axis", "Which tag axis points up in world")
+        self._tag_up_axis = QComboBox()
+        self._tag_up_axis.addItems([
+            "+Z (face up)",
+            "-Z (face down)",
+            "+Y (top up)",
+            "-Y (top down)",
+            "+X (right up)",
+            "-X (right down)",
+        ])
+        self._tag_up_axis.setCurrentIndex(0)  # Default +Z
+        self._tag_up_axis.currentIndexChanged.connect(self._on_param_changed)
+        row.add_control(self._tag_up_axis)
+        section.add_widget(row)
+
         layout.addWidget(section)
 
     def _add_physics_section(self, layout: QVBoxLayout) -> None:
@@ -475,6 +491,10 @@ class ParameterPanel(QWidget):
         self._config.apriltag.tag_size_m = self._tag_size.value()
         self._config.apriltag.family = self._tag_family.currentText()
         self._config.apriltag.min_decision_margin = self._min_margin.value()
+
+        # Map combo index to axis string
+        axis_map = ["+z", "-z", "+y", "-y", "+x", "-x"]
+        self._config.apriltag.tag_up_axis = axis_map[self._tag_up_axis.currentIndex()]
 
         # Physics config
         self._config.physics.gravity = self._gravity.value()

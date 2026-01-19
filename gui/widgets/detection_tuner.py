@@ -354,11 +354,12 @@ class DetectionTunerWidget(QWidget):
 
             # Update stats
             if self._debug_info:
+                h, w = self._current_frame.shape[:2]
                 n_total = len(self._debug_info.candidates)
                 n_accepted = len(self._debug_info.accepted_candidates)
                 n_rejected = len(self._debug_info.rejected_candidates)
 
-                stats = f"Contours: {n_total} | Accepted: {n_accepted} | Rejected: {n_rejected}"
+                stats = f"{w}×{h} | Contours: {n_total} | Accepted: {n_accepted} | Rejected: {n_rejected}"
                 if detection:
                     stats += f" | Best conf: {detection.confidence:.0%}"
                 self._stats_label.setText(stats)

@@ -3,7 +3,7 @@
 from typing import List, Optional, Tuple
 
 import numpy as np
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import Qt, pyqtSignal, QTimer
 from PyQt6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -91,7 +91,15 @@ class Trajectory3DWidget(QWidget):
         layout.addLayout(title_bar)
 
         # Check if OpenGL is available (lazy init)
-        if not _init_opengl():
+        # Note: OpenGL can cause malloc errors on some systems, so we wrap in try/except
+        opengl_available = False
+        try:
+            opengl_available = _init_opengl()
+        except Exception as e:
+            print(f"OpenGL check failed: {e}")
+            opengl_available = False
+
+        if not opengl_available:
             fallback_label = QLabel("3D visualization unavailable\n(OpenGL not supported)")
             fallback_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             fallback_label.setStyleSheet(f"""
@@ -107,42 +115,41 @@ class Trajectory3DWidget(QWidget):
             self._show_raw = QCheckBox("Raw points")
             self._show_fitted = QCheckBox("Fitted curve")
             self._show_apex = QCheckBox("Apex")
+            self._show_tags = QCheckBox("Tags")
+            self._gl_initialized = False
+            self._gl_container = None
+            self._gl_container_layout = None
             return
 
-        # 3D view
-        try:
-            self._gl_widget = gl.GLViewWidget()
-            self._gl_widget.setBackgroundColor(COLORS["bg_tertiary"])
-            self._gl_widget.setCameraPosition(distance=5, elevation=30, azimuth=45)
-            layout.addWidget(self._gl_widget, 1)
+        # 3D view - defer actual OpenGL creation to avoid startup crashes
+        self._gl_initialized = False
+        self._gl_container = QWidget()
+        self._gl_container_layout = QVBoxLayout(self._gl_container)
+        self._gl_container_layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self._gl_container, 1)
 
-            # Add grid
-            self._grid = gl.GLGridItem()
-            self._grid.setSize(4, 4)
-            self._grid.setSpacing(0.5, 0.5)
-            self._grid.setColor((100, 100, 100, 50))
-            self._gl_widget.addItem(self._grid)
-
-            # Add axis
-            self._add_axes()
-        except Exception as e:
-            # OpenGL failed to initialize
-            fallback_label = QLabel(f"3D visualization failed:\n{e}")
-            fallback_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            fallback_label.setStyleSheet(f"""
-                color: {COLORS['text_muted']};
-                background-color: {COLORS['bg_tertiary']};
-                border-radius: 8px;
-                padding: 40px;
-            """)
-            layout.addWidget(fallback_label, 1)
-            self._gl_widget = None
+        # Use a timer to defer OpenGL initialization until after window is shown
+        QTimer.singleShot(100, self._deferred_gl_init)
 
         # Plot items (will be created when data is set)
         self._raw_scatter = None
         self._fitted_line = None
         self._current_marker = None
         self._apex_marker = None
+        self._tag_markers = None  # AprilTag position markers
+
+        # Store numpy arrays to prevent garbage collection while GL uses them
+        self._raw_colors = None
+        self._fitted_line_positions = None
+        self._apex_marker_pos = None
+        self._current_marker_pos = None
+        self._tag_positions_array = None
+        self._highlight_marker_pos = None
+
+        # Frame tracking for highlighting
+        self._frame_indices = None
+        self._highlighted_frame = -1
+        self._highlight_marker = None
 
         # Visualization options
         options_layout = QHBoxLayout()
@@ -161,6 +168,11 @@ class Trajectory3DWidget(QWidget):
         self._show_apex.setChecked(True)
         self._show_apex.stateChanged.connect(self._update_visibility)
         options_layout.addWidget(self._show_apex)
+
+        self._show_tags = QCheckBox("Tags")
+        self._show_tags.setChecked(True)
+        self._show_tags.stateChanged.connect(self._update_visibility)
+        options_layout.addWidget(self._show_tags)
 
         options_layout.addStretch()
 
@@ -200,44 +212,88 @@ class Trajectory3DWidget(QWidget):
         # Axis labels
         # Note: pyqtgraph GL doesn't have built-in text, so we skip labels
 
+    def _deferred_gl_init(self) -> None:
+        """Initialize OpenGL widget after window is shown to avoid startup crashes."""
+        if self._gl_initialized:
+            return
+
+        try:
+            self._gl_widget = gl.GLViewWidget()
+            self._gl_widget.setBackgroundColor(COLORS["bg_tertiary"])
+            self._gl_widget.setCameraPosition(distance=5, elevation=30, azimuth=45)
+            self._gl_container_layout.addWidget(self._gl_widget)
+
+            # Add grid
+            self._grid = gl.GLGridItem()
+            self._grid.setSize(4, 4)
+            self._grid.setSpacing(0.5, 0.5)
+            self._grid.setColor((100, 100, 100, 50))
+            self._gl_widget.addItem(self._grid)
+
+            # Add axis
+            self._add_axes()
+            self._gl_initialized = True
+
+        except Exception as e:
+            # OpenGL failed to initialize
+            print(f"OpenGL initialization failed: {e}")
+            fallback_label = QLabel(f"3D visualization failed:\n{e}")
+            fallback_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            fallback_label.setStyleSheet(f"""
+                color: {COLORS['text_muted']};
+                background-color: {COLORS['bg_tertiary']};
+                border-radius: 8px;
+                padding: 40px;
+            """)
+            self._gl_container_layout.addWidget(fallback_label)
+            self._gl_widget = None
+
     def set_raw_positions(
         self,
         positions: np.ndarray,
         confidences: Optional[np.ndarray] = None,
+        frame_indices: Optional[np.ndarray] = None,
     ) -> None:
         """Set raw detected positions.
 
         Args:
             positions: Nx3 array of positions
             confidences: Optional Nx1 array of confidences for coloring
+            frame_indices: Optional Nx1 array of frame indices for highlighting
         """
-        self._raw_positions = positions
+        # Store copy to prevent garbage collection
+        self._raw_positions = positions.copy() if positions is not None else None
+        self._frame_indices = frame_indices.copy() if frame_indices is not None else None
+        self._highlighted_frame = -1
 
         if self._gl_widget is None or not HAS_OPENGL:
             return
 
-        # Remove old scatter
+        # Remove old scatter and highlight marker
         if self._raw_scatter is not None:
             self._gl_widget.removeItem(self._raw_scatter)
+        if hasattr(self, '_highlight_marker') and self._highlight_marker is not None:
+            self._gl_widget.removeItem(self._highlight_marker)
+            self._highlight_marker = None
 
         if positions is None or len(positions) == 0:
             self._raw_scatter = None
             return
 
-        # Color by confidence or use default
+        # Color by confidence or use default - store to prevent GC
         if confidences is not None:
             # Map confidence to color (low=red, high=green)
-            colors = np.zeros((len(positions), 4))
-            colors[:, 0] = 1 - confidences  # Red
-            colors[:, 1] = confidences  # Green
-            colors[:, 2] = 0.3
-            colors[:, 3] = 0.8
+            self._raw_colors = np.zeros((len(positions), 4))
+            self._raw_colors[:, 0] = 1 - confidences  # Red
+            self._raw_colors[:, 1] = confidences  # Green
+            self._raw_colors[:, 2] = 0.3
+            self._raw_colors[:, 3] = 0.8
         else:
-            colors = (0.3, 0.9, 0.9, 0.8)
+            self._raw_colors = (0.3, 0.9, 0.9, 0.8)
 
         self._raw_scatter = gl.GLScatterPlotItem(
-            pos=positions,
-            color=colors,
+            pos=self._raw_positions,
+            color=self._raw_colors,
             size=8,
             pxMode=True,
         )
@@ -272,11 +328,12 @@ class Trajectory3DWidget(QWidget):
         # Generate fitted curve points
         t_start, t_end = trajectory.time_range
         times = np.linspace(t_start, t_end * 1.2, 200)  # Extend slightly
-        positions = trajectory.positions_at_times(times)
+        # Store array to prevent garbage collection
+        self._fitted_line_positions = trajectory.positions_at_times(times).copy()
 
         # Create fitted line
         self._fitted_line = gl.GLLinePlotItem(
-            pos=positions,
+            pos=self._fitted_line_positions,
             color=(0.31, 0.27, 0.9, 1),  # Accent color
             width=3,
         )
@@ -289,15 +346,53 @@ class Trajectory3DWidget(QWidget):
         if g > 0 and v0z > 0:
             t_apex = v0z / g
             apex_pos = trajectory.position_at_time(t_apex)
+            # Store array to prevent garbage collection
+            self._apex_marker_pos = np.array([apex_pos]).copy()
 
             self._apex_marker = gl.GLScatterPlotItem(
-                pos=np.array([apex_pos]),
+                pos=self._apex_marker_pos,
                 color=(1, 0.84, 0, 1),  # Gold
                 size=15,
                 pxMode=True,
             )
             self._gl_widget.addItem(self._apex_marker)
             self._apex_marker.setVisible(self._show_apex.isChecked())
+
+    def set_tag_positions(
+        self,
+        positions: List[np.ndarray],
+        tag_ids: Optional[List[int]] = None,
+    ) -> None:
+        """Set AprilTag positions for visualization.
+
+        Args:
+            positions: List of 3D positions for each tag
+            tag_ids: Optional list of tag IDs (for labeling)
+        """
+        if self._gl_widget is None or not HAS_OPENGL:
+            return
+
+        # Remove old markers
+        if self._tag_markers is not None:
+            self._gl_widget.removeItem(self._tag_markers)
+            self._tag_markers = None
+
+        if not positions:
+            self._tag_positions_array = None
+            return
+
+        # Convert to array and store to prevent garbage collection
+        self._tag_positions_array = np.array(positions).copy()
+
+        # Create tag markers (cyan squares)
+        self._tag_markers = gl.GLScatterPlotItem(
+            pos=self._tag_positions_array,
+            color=(0, 1, 1, 1),  # Cyan
+            size=20,
+            pxMode=True,
+        )
+        self._gl_widget.addItem(self._tag_markers)
+        self._tag_markers.setVisible(self._show_tags.isChecked())
 
     def set_current_time(self, time: float) -> None:
         """Update current time marker.
@@ -319,13 +414,55 @@ class Trajectory3DWidget(QWidget):
 
         # Add new marker at current position
         pos = self._fitted_trajectory.position_at_time(time)
+        # Store array to prevent garbage collection
+        self._current_marker_pos = np.array([pos]).copy()
         self._current_marker = gl.GLScatterPlotItem(
-            pos=np.array([pos]),
+            pos=self._current_marker_pos,
             color=(1, 1, 1, 1),
             size=12,
             pxMode=True,
         )
         self._gl_widget.addItem(self._current_marker)
+
+    def highlight_frame(self, frame_idx: int) -> None:
+        """Highlight the detection point corresponding to a frame.
+
+        Args:
+            frame_idx: Frame index to highlight
+        """
+        if self._gl_widget is None or not HAS_OPENGL:
+            return
+
+        # Remove old highlight
+        if self._highlight_marker is not None:
+            self._gl_widget.removeItem(self._highlight_marker)
+            self._highlight_marker = None
+
+        # Check if we have frame indices and positions
+        if self._frame_indices is None or self._raw_positions is None:
+            return
+
+        # Find the position for this frame
+        matches = np.where(self._frame_indices == frame_idx)[0]
+        if len(matches) == 0:
+            # No detection for this frame
+            self._highlighted_frame = -1
+            return
+
+        # Get the position
+        idx = matches[0]
+        pos = self._raw_positions[idx]
+        self._highlighted_frame = frame_idx
+
+        # Create highlight marker (larger, bright yellow)
+        self._highlight_marker_pos = np.array([pos]).copy()
+        self._highlight_marker = gl.GLScatterPlotItem(
+            pos=self._highlight_marker_pos,
+            color=(1, 1, 0, 1),  # Bright yellow
+            size=18,
+            pxMode=True,
+        )
+        self._gl_widget.addItem(self._highlight_marker)
 
     def _update_visibility(self) -> None:
         """Update visibility of plot items."""
@@ -335,6 +472,8 @@ class Trajectory3DWidget(QWidget):
             self._fitted_line.setVisible(self._show_fitted.isChecked())
         if self._apex_marker is not None:
             self._apex_marker.setVisible(self._show_apex.isChecked())
+        if self._tag_markers is not None:
+            self._tag_markers.setVisible(self._show_tags.isChecked())
 
     def _on_view_changed(self, index: int) -> None:
         """Handle view preset change."""
@@ -390,6 +529,16 @@ class Trajectory3DWidget(QWidget):
         """Clear all data from the view."""
         self._raw_positions = None
         self._fitted_trajectory = None
+        self._frame_indices = None
+        self._highlighted_frame = -1
+
+        # Clear stored arrays
+        self._raw_colors = None
+        self._fitted_line_positions = None
+        self._apex_marker_pos = None
+        self._current_marker_pos = None
+        self._tag_positions_array = None
+        self._highlight_marker_pos = None
 
         if self._gl_widget is None:
             return
@@ -409,3 +558,11 @@ class Trajectory3DWidget(QWidget):
         if self._apex_marker is not None:
             self._gl_widget.removeItem(self._apex_marker)
             self._apex_marker = None
+
+        if self._tag_markers is not None:
+            self._gl_widget.removeItem(self._tag_markers)
+            self._tag_markers = None
+
+        if self._highlight_marker is not None:
+            self._gl_widget.removeItem(self._highlight_marker)
+            self._highlight_marker = None

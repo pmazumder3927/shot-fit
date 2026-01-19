@@ -48,6 +48,13 @@ class AprilTagConfig:
     # Minimum decision margin for valid detection
     min_decision_margin: float = 30.0
 
+    # Tag orientation - which tag axis points "up" in world coordinates
+    # Options: "+z" (tag face up), "-z" (tag face down),
+    #          "+y" (tag top up), "-y" (tag top down),
+    #          "+x" (tag right up), "-x" (tag right down)
+    # Default "+z" means tag is lying flat, facing upward (e.g., on floor/table)
+    tag_up_axis: str = "+z"
+
 
 @dataclass
 class PhysicsConfig:
