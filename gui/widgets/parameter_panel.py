@@ -401,6 +401,11 @@ class ParameterPanel(QWidget):
         """Add visualization settings section."""
         section = CollapsibleSection("Visualization")
 
+        self._flip_video = QCheckBox("Flip video upside down")
+        self._flip_video.setChecked(False)
+        self._flip_video.stateChanged.connect(self._on_vis_changed)
+        section.add_widget(self._flip_video)
+
         self._show_ball = QCheckBox("Show ball detection")
         self._show_ball.setChecked(True)
         self._show_ball.stateChanged.connect(self._on_vis_changed)
@@ -488,6 +493,10 @@ class ParameterPanel(QWidget):
         return self._calibration_path
 
     @property
+    def flip_video(self) -> bool:
+        return self._flip_video.isChecked()
+
+    @property
     def show_ball(self) -> bool:
         return self._show_ball.isChecked()
 
@@ -509,3 +518,111 @@ class ParameterPanel(QWidget):
         from pathlib import Path
         self._calib_label.setText(Path(path).name)
         self._calib_label.setStyleSheet(f"color: {COLORS['success']};")
+
+    def set_hsv_from_color(
+        self,
+        h_center: int,
+        s_center: int,
+        v_center: int,
+        h_range: int,
+        s_range: int,
+        v_range: int,
+        mode: str = "reset",
+    ) -> None:
+        """Set HSV range from a picked color.
+
+        Args:
+            h_center: Hue center value (0-180)
+            s_center: Saturation center value (0-255)
+            v_center: Value center value (0-255)
+            h_range: Hue range (+/-)
+            s_range: Saturation range (+/-)
+            v_range: Value range (+/-)
+            mode: "add" (expand range to include), "subtract" (shrink range to exclude),
+                  or "reset" (replace range with clicked color)
+        """
+        # Block signals to prevent multiple updates
+        self._hue_min.blockSignals(True)
+        self._hue_max.blockSignals(True)
+        self._sat_min.blockSignals(True)
+        self._sat_max.blockSignals(True)
+        self._val_min.blockSignals(True)
+        self._val_max.blockSignals(True)
+
+        # Calculate bounds from clicked color
+        clicked_h_min = max(0, h_center - h_range)
+        clicked_h_max = min(180, h_center + h_range)
+        clicked_s_min = max(0, s_center - s_range)
+        clicked_s_max = min(255, s_center + s_range)
+        clicked_v_min = max(0, v_center - v_range)
+        clicked_v_max = min(255, v_center + v_range)
+
+        if mode == "add":
+            # Expand current range to include the clicked color
+            h_min = min(self._hue_min.value(), clicked_h_min)
+            h_max = max(self._hue_max.value(), clicked_h_max)
+            s_min = min(self._sat_min.value(), clicked_s_min)
+            s_max = max(self._sat_max.value(), clicked_s_max)
+            v_min = min(self._val_min.value(), clicked_v_min)
+            v_max = max(self._val_max.value(), clicked_v_max)
+        elif mode == "subtract":
+            # Shrink current range to exclude the clicked color
+            # Strategy: move the nearest boundary towards the center
+            current_h_min = self._hue_min.value()
+            current_h_max = self._hue_max.value()
+            current_s_min = self._sat_min.value()
+            current_s_max = self._sat_max.value()
+            current_v_min = self._val_min.value()
+            current_v_max = self._val_max.value()
+
+            # For each channel, shrink from the side closest to clicked center
+            # Hue
+            if h_center - current_h_min < current_h_max - h_center:
+                h_min = min(current_h_max, max(current_h_min, h_center + h_range + 1))
+                h_max = current_h_max
+            else:
+                h_min = current_h_min
+                h_max = max(current_h_min, min(current_h_max, h_center - h_range - 1))
+
+            # Saturation
+            if s_center - current_s_min < current_s_max - s_center:
+                s_min = min(current_s_max, max(current_s_min, s_center + s_range + 1))
+                s_max = current_s_max
+            else:
+                s_min = current_s_min
+                s_max = max(current_s_min, min(current_s_max, s_center - s_range - 1))
+
+            # Value
+            if v_center - current_v_min < current_v_max - v_center:
+                v_min = min(current_v_max, max(current_v_min, v_center + v_range + 1))
+                v_max = current_v_max
+            else:
+                v_min = current_v_min
+                v_max = max(current_v_min, min(current_v_max, v_center - v_range - 1))
+        else:  # mode == "reset"
+            # Replace range with clicked color
+            h_min = clicked_h_min
+            h_max = clicked_h_max
+            s_min = clicked_s_min
+            s_max = clicked_s_max
+            v_min = clicked_v_min
+            v_max = clicked_v_max
+
+        # Set values
+        self._hue_min.setValue(h_min)
+        self._hue_max.setValue(h_max)
+        self._sat_min.setValue(s_min)
+        self._sat_max.setValue(s_max)
+        self._val_min.setValue(v_min)
+        self._val_max.setValue(v_max)
+
+        # Unblock signals
+        self._hue_min.blockSignals(False)
+        self._hue_max.blockSignals(False)
+        self._sat_min.blockSignals(False)
+        self._sat_max.blockSignals(False)
+        self._val_min.blockSignals(False)
+        self._val_max.blockSignals(False)
+
+        # Trigger single update
+        self._on_param_changed()

@@ -203,11 +203,11 @@ class ResultsPanel(QWidget):
         layout.addWidget(init_label)
 
         self._init_pos_label = QLabel("Position: --")
-        self._init_pos_label.setStyleSheet(f"color: {COLORS['text_secondary']}; font-family: monospace;")
+        self._init_pos_label.setStyleSheet(f"color: {COLORS['text_secondary']}; font-family: 'Menlo', 'Monaco', 'Courier New';")
         layout.addWidget(self._init_pos_label)
 
         self._init_vel_label = QLabel("Velocity: --")
-        self._init_vel_label.setStyleSheet(f"color: {COLORS['text_secondary']}; font-family: monospace;")
+        self._init_vel_label.setStyleSheet(f"color: {COLORS['text_secondary']}; font-family: 'Menlo', 'Monaco', 'Courier New';")
         layout.addWidget(self._init_vel_label)
 
         # Export section

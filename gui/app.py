@@ -17,6 +17,7 @@ from PyQt6.QtWidgets import (
     QTabWidget,
     QMessageBox,
     QStatusBar,
+    QSizePolicy,
 )
 
 from gui.theme import DARK_STYLESHEET, COLORS
@@ -121,27 +122,42 @@ class MainWindow(QMainWindow):
     def _setup_ui(self) -> None:
         """Setup the user interface."""
         self.setWindowTitle("Shot-Fit - Ball Trajectory Tracker")
-        self.setMinimumSize(1400, 900)
+        self.setMinimumSize(1200, 800)
         self.resize(1600, 1000)
 
         # Apply dark theme
         self.setStyleSheet(DARK_STYLESHEET)
 
-        # Central widget
+        # Central widget with splitter for resizable panels
         central = QWidget()
         self.setCentralWidget(central)
 
         main_layout = QHBoxLayout(central)
-        main_layout.setContentsMargins(8, 8, 8, 8)
-        main_layout.setSpacing(8)
+        main_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.setSpacing(0)
 
-        # Left panel - Parameters
+        # Main splitter for three panels
+        self._main_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._main_splitter.setHandleWidth(6)
+        self._main_splitter.setStyleSheet(f"""
+            QSplitter::handle {{
+                background-color: {COLORS["border"]};
+            }}
+            QSplitter::handle:hover {{
+                background-color: {COLORS["accent"]};
+            }}
+        """)
+
+        # Left panel - Parameters (resizable)
         self._param_panel = ParameterPanel()
-        self._param_panel.setFixedWidth(320)
-        main_layout.addWidget(self._param_panel)
+        self._param_panel.setMinimumWidth(280)
+        self._param_panel.setMaximumWidth(600)
+        self._main_splitter.addWidget(self._param_panel)
 
-        # Center - Main content
-        center_layout = QVBoxLayout()
+        # Center - Main content (video + status)
+        center_widget = QWidget()
+        center_layout = QVBoxLayout(center_widget)
+        center_layout.setContentsMargins(8, 8, 8, 8)
         center_layout.setSpacing(8)
 
         # Video player
@@ -152,11 +168,12 @@ class MainWindow(QMainWindow):
         self._status_widget = ProcessingStatus()
         center_layout.addWidget(self._status_widget)
 
-        main_layout.addLayout(center_layout, 1)
+        self._main_splitter.addWidget(center_widget)
 
         # Right panel - Tabs for detection tuner, 3D view, results, and log
         right_tabs = QTabWidget()
-        right_tabs.setFixedWidth(500)
+        right_tabs.setMinimumWidth(350)
+        right_tabs.setMaximumWidth(800)
 
         # Detection tuner tab (first for easy access during tuning)
         self._detection_tuner = DetectionTunerWidget()
@@ -174,7 +191,15 @@ class MainWindow(QMainWindow):
         self._log_panel = LogPanel()
         right_tabs.addTab(self._log_panel, "Log")
 
-        main_layout.addWidget(right_tabs)
+        self._main_splitter.addWidget(right_tabs)
+
+        # Set initial splitter sizes (left: 320, center: stretch, right: 450)
+        self._main_splitter.setSizes([320, 800, 450])
+        self._main_splitter.setStretchFactor(0, 0)  # Left doesn't stretch
+        self._main_splitter.setStretchFactor(1, 1)  # Center stretches
+        self._main_splitter.setStretchFactor(2, 0)  # Right doesn't stretch
+
+        main_layout.addWidget(self._main_splitter)
 
         # Status bar
         self._status_bar = QStatusBar()
@@ -193,6 +218,7 @@ class MainWindow(QMainWindow):
         # Video player
         self._video_player.video_loaded.connect(self._on_video_loaded)
         self._video_player.frame_changed.connect(self._on_frame_changed)
+        self._video_player.color_picked.connect(self._on_color_picked)
 
         # Parameters
         self._param_panel.calibration_loaded.connect(self._on_calibration_loaded)
@@ -239,6 +265,7 @@ class MainWindow(QMainWindow):
     def _on_params_changed(self) -> None:
         """Handle parameter change."""
         # Update video player visualization settings
+        self._video_player.set_flip_video(self._param_panel.flip_video)
         self._video_player.set_show_ball(self._param_panel.show_ball)
         self._video_player.set_show_tags(self._param_panel.show_tags)
         self._video_player.set_show_trajectory(self._param_panel.show_trajectory)
@@ -246,6 +273,7 @@ class MainWindow(QMainWindow):
 
         # Clear cache to force re-detection with new params
         self._detection_cache.clear()
+        self._trajectory_history.clear()
 
         # Update detection tuner with new config
         self._detection_tuner.set_config(self._param_panel.config.ball)
@@ -264,6 +292,34 @@ class MainWindow(QMainWindow):
         current_frame = self._video_player.current_frame
         if current_frame is not None:
             self._detection_tuner.set_frame(current_frame)
+
+    def _on_color_picked(
+        self,
+        h_center: int,
+        s_center: int,
+        v_center: int,
+        h_range: int,
+        s_range: int,
+        v_range: int,
+        mode: str,
+    ) -> None:
+        """Handle color picked from video click.
+
+        Args:
+            h_center, s_center, v_center: HSV center values
+            h_range, s_range, v_range: HSV ranges
+            mode: "add" (expand), "subtract" (shrink), or "reset" (replace)
+        """
+        self._param_panel.set_hsv_from_color(
+            h_center, s_center, v_center, h_range, s_range, v_range, mode
+        )
+
+        mode_desc = {"add": "expanded", "subtract": "shrunk", "reset": "set to"}[mode]
+        self._log_panel.info(
+            f"HSV filter {mode_desc}: H={h_center} (±{h_range}), "
+            f"S={s_center} (±{s_range}), V={v_center} (±{v_range})"
+        )
+        self._status_bar.showMessage(f"HSV filter {mode_desc} from clicked color")
 
     def _process_frame_preview(
         self, frame: np.ndarray, frame_idx: int

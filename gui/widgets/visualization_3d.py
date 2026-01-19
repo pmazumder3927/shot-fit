@@ -14,11 +14,32 @@ from PyQt6.QtWidgets import (
     QComboBox,
 )
 
-import pyqtgraph as pg
-import pyqtgraph.opengl as gl
-
 from gui.theme import COLORS
 from physics.parabola import FittedTrajectory
+
+# Lazy import for pyqtgraph OpenGL - defer until actually needed
+pg = None
+gl = None
+HAS_OPENGL = None  # None = not yet checked
+
+
+def _init_opengl():
+    """Lazily initialize OpenGL support."""
+    global pg, gl, HAS_OPENGL
+    if HAS_OPENGL is not None:
+        return HAS_OPENGL
+
+    try:
+        import pyqtgraph as _pg
+        import pyqtgraph.opengl as _gl
+        pg = _pg
+        gl = _gl
+        HAS_OPENGL = True
+    except (ImportError, RuntimeError, Exception) as e:
+        print(f"OpenGL initialization failed: {e}")
+        HAS_OPENGL = False
+
+    return HAS_OPENGL
 
 
 class Trajectory3DWidget(QWidget):
@@ -30,6 +51,7 @@ class Trajectory3DWidget(QWidget):
         self._raw_positions: Optional[np.ndarray] = None
         self._fitted_trajectory: Optional[FittedTrajectory] = None
         self._current_time: float = 0.0
+        self._gl_widget = None
 
         self._setup_ui()
 
@@ -68,27 +90,59 @@ class Trajectory3DWidget(QWidget):
 
         layout.addLayout(title_bar)
 
+        # Check if OpenGL is available (lazy init)
+        if not _init_opengl():
+            fallback_label = QLabel("3D visualization unavailable\n(OpenGL not supported)")
+            fallback_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            fallback_label.setStyleSheet(f"""
+                color: {COLORS['text_muted']};
+                font-size: 14px;
+                background-color: {COLORS['bg_tertiary']};
+                border-radius: 8px;
+                padding: 40px;
+            """)
+            layout.addWidget(fallback_label, 1)
+
+            # Create dummy checkboxes that do nothing
+            self._show_raw = QCheckBox("Raw points")
+            self._show_fitted = QCheckBox("Fitted curve")
+            self._show_apex = QCheckBox("Apex")
+            return
+
         # 3D view
-        self._gl_widget = gl.GLViewWidget()
-        self._gl_widget.setBackgroundColor(COLORS["bg_tertiary"])
-        self._gl_widget.setCameraPosition(distance=5, elevation=30, azimuth=45)
-        layout.addWidget(self._gl_widget, 1)
+        try:
+            self._gl_widget = gl.GLViewWidget()
+            self._gl_widget.setBackgroundColor(COLORS["bg_tertiary"])
+            self._gl_widget.setCameraPosition(distance=5, elevation=30, azimuth=45)
+            layout.addWidget(self._gl_widget, 1)
 
-        # Add grid
-        self._grid = gl.GLGridItem()
-        self._grid.setSize(4, 4)
-        self._grid.setSpacing(0.5, 0.5)
-        self._grid.setColor((100, 100, 100, 50))
-        self._gl_widget.addItem(self._grid)
+            # Add grid
+            self._grid = gl.GLGridItem()
+            self._grid.setSize(4, 4)
+            self._grid.setSpacing(0.5, 0.5)
+            self._grid.setColor((100, 100, 100, 50))
+            self._gl_widget.addItem(self._grid)
 
-        # Add axis
-        self._add_axes()
+            # Add axis
+            self._add_axes()
+        except Exception as e:
+            # OpenGL failed to initialize
+            fallback_label = QLabel(f"3D visualization failed:\n{e}")
+            fallback_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            fallback_label.setStyleSheet(f"""
+                color: {COLORS['text_muted']};
+                background-color: {COLORS['bg_tertiary']};
+                border-radius: 8px;
+                padding: 40px;
+            """)
+            layout.addWidget(fallback_label, 1)
+            self._gl_widget = None
 
         # Plot items (will be created when data is set)
-        self._raw_scatter: Optional[gl.GLScatterPlotItem] = None
-        self._fitted_line: Optional[gl.GLLinePlotItem] = None
-        self._current_marker: Optional[gl.GLScatterPlotItem] = None
-        self._apex_marker: Optional[gl.GLScatterPlotItem] = None
+        self._raw_scatter = None
+        self._fitted_line = None
+        self._current_marker = None
+        self._apex_marker = None
 
         # Visualization options
         options_layout = QHBoxLayout()
@@ -114,6 +168,9 @@ class Trajectory3DWidget(QWidget):
 
     def _add_axes(self) -> None:
         """Add coordinate axes to the view."""
+        if self._gl_widget is None or not HAS_OPENGL:
+            return
+
         axis_length = 1.0
 
         # X axis (red)
@@ -156,6 +213,9 @@ class Trajectory3DWidget(QWidget):
         """
         self._raw_positions = positions
 
+        if self._gl_widget is None or not HAS_OPENGL:
+            return
+
         # Remove old scatter
         if self._raw_scatter is not None:
             self._gl_widget.removeItem(self._raw_scatter)
@@ -194,6 +254,9 @@ class Trajectory3DWidget(QWidget):
             trajectory: Fitted ballistic trajectory
         """
         self._fitted_trajectory = trajectory
+
+        if self._gl_widget is None or not HAS_OPENGL:
+            return
 
         # Remove old items
         if self._fitted_line is not None:
@@ -244,6 +307,9 @@ class Trajectory3DWidget(QWidget):
         """
         self._current_time = time
 
+        if self._gl_widget is None or not HAS_OPENGL:
+            return
+
         if self._fitted_trajectory is None:
             return
 
@@ -272,6 +338,9 @@ class Trajectory3DWidget(QWidget):
 
     def _on_view_changed(self, index: int) -> None:
         """Handle view preset change."""
+        if self._gl_widget is None:
+            return
+
         if index == 0:  # Perspective
             self._gl_widget.setCameraPosition(
                 distance=5, elevation=30, azimuth=45
@@ -296,6 +365,9 @@ class Trajectory3DWidget(QWidget):
 
     def _auto_fit_view(self) -> None:
         """Auto-fit camera to show all data."""
+        if self._gl_widget is None or not HAS_OPENGL:
+            return
+
         if self._raw_positions is None or len(self._raw_positions) == 0:
             return
 
@@ -318,6 +390,9 @@ class Trajectory3DWidget(QWidget):
         """Clear all data from the view."""
         self._raw_positions = None
         self._fitted_trajectory = None
+
+        if self._gl_widget is None:
+            return
 
         if self._raw_scatter is not None:
             self._gl_widget.removeItem(self._raw_scatter)

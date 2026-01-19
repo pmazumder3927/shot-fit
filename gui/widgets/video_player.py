@@ -6,8 +6,8 @@ from typing import Callable, Optional
 
 import cv2
 import numpy as np
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QSize
-from PyQt6.QtGui import QImage, QPixmap, QPainter, QColor, QPen, QFont
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QSize, QPoint
+from PyQt6.QtGui import QImage, QPixmap, QPainter, QColor, QPen, QFont, QMouseEvent
 from PyQt6.QtWidgets import (
     QWidget,
     QVBoxLayout,
@@ -20,6 +20,75 @@ from PyQt6.QtWidgets import (
     QSizePolicy,
     QFileDialog,
 )
+
+
+class ClickableVideoLabel(QLabel):
+    """Video label that emits click positions with modifiers."""
+
+    # x, y, mode: "add" (expand), "subtract" (shrink), "reset" (replace)
+    clicked = pyqtSignal(int, int, str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._pixmap_rect = None  # Rect where pixmap is actually drawn
+        self._original_size = None  # Original image size (w, h)
+        self.setCursor(Qt.CursorShape.CrossCursor)
+        self.setToolTip("Click: add color | Shift+click: reset to color | Right-click: subtract color")
+
+    def set_original_size(self, width: int, height: int) -> None:
+        """Set the original image size for coordinate mapping."""
+        self._original_size = (width, height)
+
+    def setPixmap(self, pixmap: QPixmap) -> None:
+        """Override to track pixmap rect."""
+        super().setPixmap(pixmap)
+        if pixmap and not pixmap.isNull():
+            # Calculate where pixmap is drawn (centered)
+            label_size = self.size()
+            pm_size = pixmap.size()
+            x = (label_size.width() - pm_size.width()) // 2
+            y = (label_size.height() - pm_size.height()) // 2
+            self._pixmap_rect = (x, y, pm_size.width(), pm_size.height())
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        """Handle mouse click to pick color."""
+        if self._pixmap_rect is None or self._original_size is None:
+            return
+
+        # Determine mode based on button and modifiers
+        if event.button() == Qt.MouseButton.LeftButton:
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                mode = "reset"
+            else:
+                mode = "add"
+        elif event.button() == Qt.MouseButton.RightButton:
+            mode = "subtract"
+        else:
+            return
+
+        # Get click position relative to label
+        pos = event.position()
+        click_x, click_y = int(pos.x()), int(pos.y())
+
+        # Check if click is within pixmap area
+        px, py, pw, ph = self._pixmap_rect
+        if not (px <= click_x < px + pw and py <= click_y < py + ph):
+            return
+
+        # Convert to pixmap-local coordinates
+        local_x = click_x - px
+        local_y = click_y - py
+
+        # Scale to original image coordinates
+        orig_w, orig_h = self._original_size
+        img_x = int(local_x * orig_w / pw)
+        img_y = int(local_y * orig_h / ph)
+
+        # Clamp to valid range
+        img_x = max(0, min(img_x, orig_w - 1))
+        img_y = max(0, min(img_y, orig_h - 1))
+
+        self.clicked.emit(img_x, img_y, mode)
 
 from gui.theme import COLORS
 
@@ -57,6 +126,8 @@ class VideoPlayerWidget(QWidget):
     video_loaded = pyqtSignal(str, float, int)  # path, fps, frame_count
     playback_started = pyqtSignal()
     playback_stopped = pyqtSignal()
+    # h, s, v, h_range, s_range, v_range, mode ("add", "subtract", "reset")
+    color_picked = pyqtSignal(int, int, int, int, int, int, str)
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
@@ -77,6 +148,7 @@ class VideoPlayerWidget(QWidget):
         self._show_debug_mask: bool = False
         self._show_grid: bool = False
         self._show_info_overlay: bool = True
+        self._flip_video: bool = False
 
         # Current annotations
         self._annotations: Optional[FrameAnnotations] = None
@@ -93,8 +165,8 @@ class VideoPlayerWidget(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
 
-        # Video display area
-        self._video_label = QLabel()
+        # Video display area (clickable for color picking)
+        self._video_label = ClickableVideoLabel()
         self._video_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._video_label.setMinimumSize(640, 480)
         self._video_label.setSizePolicy(
@@ -107,9 +179,10 @@ class VideoPlayerWidget(QWidget):
                 border: 1px solid {COLORS["border"]};
             }}
         """)
+        self._video_label.clicked.connect(self._on_video_clicked)
 
         # Placeholder text
-        self._video_label.setText("Drop video here or click 'Load Video'")
+        self._video_label.setText("Click on video to pick ball color")
 
         layout.addWidget(self._video_label, 1)
 
@@ -118,7 +191,7 @@ class VideoPlayerWidget(QWidget):
         timeline_layout.setSpacing(12)
 
         self._time_label = QLabel("00:00.000")
-        self._time_label.setStyleSheet(f"color: {COLORS['text_secondary']}; font-family: monospace;")
+        self._time_label.setStyleSheet(f"color: {COLORS['text_secondary']}; font-family: 'Menlo', 'Monaco', 'Courier New';")
         self._time_label.setFixedWidth(80)
 
         self._timeline_slider = QSlider(Qt.Orientation.Horizontal)
@@ -130,7 +203,7 @@ class VideoPlayerWidget(QWidget):
         self._timeline_slider.sliderReleased.connect(self._on_slider_released)
 
         self._duration_label = QLabel("00:00.000")
-        self._duration_label.setStyleSheet(f"color: {COLORS['text_secondary']}; font-family: monospace;")
+        self._duration_label.setStyleSheet(f"color: {COLORS['text_secondary']}; font-family: 'Menlo', 'Monaco', 'Courier New';")
         self._duration_label.setFixedWidth(80)
         self._duration_label.setAlignment(Qt.AlignmentFlag.AlignRight)
 
@@ -198,7 +271,7 @@ class VideoPlayerWidget(QWidget):
 
         # Frame counter
         self._frame_label = QLabel("Frame: 0 / 0")
-        self._frame_label.setStyleSheet(f"color: {COLORS['text_secondary']}; font-family: monospace;")
+        self._frame_label.setStyleSheet(f"color: {COLORS['text_secondary']}; font-family: 'Menlo', 'Monaco', 'Courier New';")
         self._frame_label.setFixedWidth(140)
         self._frame_label.setAlignment(Qt.AlignmentFlag.AlignRight)
         controls_layout.addWidget(self._frame_label)
@@ -265,6 +338,10 @@ class VideoPlayerWidget(QWidget):
 
         ret, frame = self._cap.read()
         if ret:
+            # Apply flip if enabled
+            if self._flip_video:
+                frame = cv2.flip(frame, -1)  # -1 flips both axes (180 degree rotation)
+
             self._current_frame = frame
             self._current_frame_idx = frame_idx
 
@@ -292,14 +369,17 @@ class VideoPlayerWidget(QWidget):
         if self._show_info_overlay:
             display = self._draw_info_overlay(display)
 
-        # Convert to Qt format
-        rgb_frame = cv2.cvtColor(display, cv2.COLOR_BGR2RGB)
+        # Convert to Qt format - make contiguous copy for safety
+        rgb_frame = np.ascontiguousarray(cv2.cvtColor(display, cv2.COLOR_BGR2RGB))
         h, w, ch = rgb_frame.shape
         bytes_per_line = ch * w
 
         qt_image = QImage(
             rgb_frame.data, w, h, bytes_per_line, QImage.Format.Format_RGB888
-        )
+        ).copy()  # Deep copy to avoid memory issues
+
+        # Track original size for click coordinate mapping
+        self._video_label.set_original_size(w, h)
 
         # Scale to fit label while maintaining aspect ratio
         label_size = self._video_label.size()
@@ -310,6 +390,49 @@ class VideoPlayerWidget(QWidget):
         )
 
         self._video_label.setPixmap(scaled_pixmap)
+
+    def _on_video_clicked(self, x: int, y: int, mode: str) -> None:
+        """Handle click on video to pick color.
+
+        Args:
+            x: X coordinate in original image
+            y: Y coordinate in original image
+            mode: "add" (expand range), "subtract" (shrink range), or "reset" (replace range)
+        """
+        if self._current_frame is None:
+            return
+
+        # Sample a small region around the click point for more robust color picking
+        h, w = self._current_frame.shape[:2]
+        radius = 5  # Sample 11x11 region
+
+        x1 = max(0, x - radius)
+        x2 = min(w, x + radius + 1)
+        y1 = max(0, y - radius)
+        y2 = min(h, y + radius + 1)
+
+        region = self._current_frame[y1:y2, x1:x2]
+
+        # Convert to HSV
+        hsv_region = cv2.cvtColor(region, cv2.COLOR_BGR2HSV)
+
+        # Get min/max HSV values in the region
+        h_vals = hsv_region[:, :, 0].flatten()
+        s_vals = hsv_region[:, :, 1].flatten()
+        v_vals = hsv_region[:, :, 2].flatten()
+
+        # Calculate center and range for each channel
+        h_center = int(np.median(h_vals))
+        s_center = int(np.median(s_vals))
+        v_center = int(np.median(v_vals))
+
+        # Calculate ranges (with some padding)
+        h_range = max(10, int(np.std(h_vals) * 2) + 5)
+        s_range = max(30, int(np.std(s_vals) * 2) + 20)
+        v_range = max(30, int(np.std(v_vals) * 2) + 20)
+
+        # Emit signal with HSV values, ranges, and mode
+        self.color_picked.emit(h_center, s_center, v_center, h_range, s_range, v_range, mode)
 
     def _draw_annotations(
         self, frame: np.ndarray, annotations: FrameAnnotations
@@ -588,6 +711,13 @@ class VideoPlayerWidget(QWidget):
     def video_path(self) -> Optional[str]:
         """Get loaded video path."""
         return self._video_path
+
+    def set_flip_video(self, flip: bool) -> None:
+        if self._flip_video != flip:
+            self._flip_video = flip
+            # Re-read current frame with new flip setting
+            if self._cap is not None:
+                self._seek_frame(self._current_frame_idx)
 
     def set_show_ball(self, show: bool) -> None:
         self._show_ball = show

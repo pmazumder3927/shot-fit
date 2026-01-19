@@ -24,7 +24,7 @@ DARK_STYLESHEET = f"""
 QMainWindow, QWidget {{
     background-color: {COLORS["bg_primary"]};
     color: {COLORS["text_primary"]};
-    font-family: -apple-system, "SF Pro Display", "Segoe UI", sans-serif;
+    font-family: "Helvetica Neue", "Helvetica", "Arial";
     font-size: 13px;
 }}
 
@@ -274,7 +274,7 @@ QTextEdit, QPlainTextEdit {{
     border: 1px solid {COLORS["border"]};
     border-radius: 6px;
     padding: 8px;
-    font-family: "JetBrains Mono", "Fira Code", "Consolas", monospace;
+    font-family: "SF Mono", "Menlo", "Monaco", "Consolas", "Courier New";
     font-size: 12px;
 }}
 

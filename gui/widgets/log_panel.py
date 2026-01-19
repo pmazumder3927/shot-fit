@@ -112,7 +112,7 @@ class LogPanel(QWidget):
                 border: 1px solid {COLORS["border"]};
                 border-radius: 6px;
                 padding: 8px;
-                font-family: "JetBrains Mono", "Fira Code", "Consolas", monospace;
+                font-family: 'SF Mono', 'Menlo', 'Monaco', 'Courier New';
                 font-size: 11px;
             }}
         """)

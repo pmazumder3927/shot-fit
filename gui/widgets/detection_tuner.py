@@ -63,35 +63,38 @@ class DebugViewLabel(QLabel):
             self._image_data = None
             return
 
-        # Convert to display format
-        if len(image.shape) == 2:
-            # Grayscale/mask
-            if is_mask:
-                # Color the mask for visibility
-                display = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+        try:
+            # Convert to display format
+            if len(image.shape) == 2:
+                # Grayscale/mask
+                if is_mask:
+                    display = cv2.cvtColor(image, cv2.COLOR_GRAY2BGR)
+                else:
+                    display = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
             else:
-                display = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
-        else:
-            display = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+                display = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
 
-        # Make contiguous copy and store reference to prevent garbage collection
-        self._image_data = np.ascontiguousarray(display)
+            # Make contiguous copy and store reference
+            self._image_data = np.ascontiguousarray(display).copy()
 
-        h, w = self._image_data.shape[:2]
-        ch = 3
-        bytes_per_line = ch * w
+            h, w = self._image_data.shape[:2]
+            ch = 3
+            bytes_per_line = ch * w
 
-        qt_image = QImage(
-            self._image_data.data, w, h, bytes_per_line, QImage.Format.Format_RGB888
-        )
+            # Create QImage and immediately copy it to avoid memory issues
+            qt_image = QImage(
+                self._image_data.data, w, h, bytes_per_line, QImage.Format.Format_RGB888
+            ).copy()  # .copy() creates a deep copy, making Qt own the data
 
-        # Scale to fit - create pixmap immediately to copy data
-        scaled = QPixmap.fromImage(qt_image).scaled(
-            self.size(),
-            Qt.AspectRatioMode.KeepAspectRatio,
-            Qt.TransformationMode.SmoothTransformation,
-        )
-        self.setPixmap(scaled)
+            # Scale to fit
+            scaled = QPixmap.fromImage(qt_image).scaled(
+                self.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self.setPixmap(scaled)
+        except Exception as e:
+            self.setText(f"Error: {e}")
 
 
 class CandidateListWidget(QWidget):
@@ -274,7 +277,7 @@ class DetectionTunerWidget(QWidget):
             padding: 4px 8px;
             background-color: {COLORS['bg_card']};
             border-radius: 4px;
-            font-family: monospace;
+            font-family: 'Menlo', 'Monaco', 'Courier New';
         """)
         layout.addWidget(self._stats_label)
 
@@ -367,72 +370,75 @@ class DetectionTunerWidget(QWidget):
         if self._current_frame is None or self._debug_info is None:
             return
 
-        frame = self._current_frame
-        debug = self._debug_info
-        show_rejected = self._show_rejected.isChecked()
+        try:
+            frame = self._current_frame.copy()
+            debug = self._debug_info
+            show_rejected = self._show_rejected.isChecked()
 
-        # Original with overlay
-        detector = BallDetector(self._config)
-        original_overlay = detector.draw_debug_overlay(frame, debug, show_rejected)
-        self._original_view.set_image(original_overlay)
+            # Original with overlay
+            detector = BallDetector(self._config)
+            original_overlay = detector.draw_debug_overlay(frame.copy(), debug, show_rejected)
+            self._original_view.set_image(original_overlay)
 
-        # HSV mask - colorize for visibility
-        hsv_colored = np.zeros((*debug.hsv_mask.shape, 3), dtype=np.uint8)
-        hsv_colored[debug.hsv_mask > 0] = [0, 255, 255]  # Yellow where mask is active
-        self._hsv_mask_view.set_image(hsv_colored)
+            # HSV mask - colorize for visibility
+            hsv_colored = np.zeros((*debug.hsv_mask.shape, 3), dtype=np.uint8)
+            hsv_colored[debug.hsv_mask > 0] = [0, 255, 255]  # Yellow where mask is active
+            self._hsv_mask_view.set_image(hsv_colored.copy())
 
-        # Morphed mask - colorize
-        morph_colored = np.zeros((*debug.morphed_mask.shape, 3), dtype=np.uint8)
-        morph_colored[debug.morphed_mask > 0] = [0, 255, 0]  # Green
-        self._morphed_view.set_image(morph_colored)
+            # Morphed mask - colorize
+            morph_colored = np.zeros((*debug.morphed_mask.shape, 3), dtype=np.uint8)
+            morph_colored[debug.morphed_mask > 0] = [0, 255, 0]  # Green
+            self._morphed_view.set_image(morph_colored.copy())
 
-        # Candidates view - all contours drawn
-        candidates_img = frame.copy()
-        for candidate in debug.candidates:
-            if not show_rejected and candidate.rejection_reason != RejectionReason.ACCEPTED:
-                continue
+            # Candidates view - all contours drawn
+            candidates_img = frame.copy()
+            for candidate in debug.candidates:
+                if not show_rejected and candidate.rejection_reason != RejectionReason.ACCEPTED:
+                    continue
 
-            color = self._get_candidate_color(candidate.rejection_reason)
-            if candidate.contour is not None:
-                cv2.drawContours(candidates_img, [candidate.contour], -1, color, 2)
+                color = self._get_candidate_color(candidate.rejection_reason)
+                if candidate.contour is not None:
+                    cv2.drawContours(candidates_img, [candidate.contour], -1, color, 2)
 
-        self._candidates_view.set_image(candidates_img)
+            self._candidates_view.set_image(candidates_img)
 
-        # Final result - only accepted detection
-        result_img = frame.copy()
-        accepted = debug.accepted_candidates
-        if accepted:
-            best = max(accepted, key=lambda c: c.confidence)
-            center = (int(best.center[0]), int(best.center[1]))
-            radius = int(best.radius_px)
-            cv2.circle(result_img, center, radius, (0, 255, 0), 3)
-            cv2.circle(result_img, center, 5, (0, 255, 0), -1)
-            cv2.putText(
-                result_img,
-                f"{best.confidence:.0%}",
-                (center[0] + radius + 5, center[1]),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                1.0,
-                (0, 255, 0),
-                2,
-            )
-        else:
-            # Draw "NO DETECTION" text
-            h, w = result_img.shape[:2]
-            cv2.putText(
-                result_img,
-                "NO DETECTION",
-                (w // 2 - 100, h // 2),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                1.0,
-                (0, 0, 255),
-                2,
-            )
+            # Final result - only accepted detection
+            result_img = frame.copy()
+            accepted = debug.accepted_candidates
+            if accepted:
+                best = max(accepted, key=lambda c: c.confidence)
+                center = (int(best.center[0]), int(best.center[1]))
+                radius = int(best.radius_px)
+                cv2.circle(result_img, center, radius, (0, 255, 0), 3)
+                cv2.circle(result_img, center, 5, (0, 255, 0), -1)
+                cv2.putText(
+                    result_img,
+                    f"{best.confidence:.0%}",
+                    (center[0] + radius + 5, center[1]),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    1.0,
+                    (0, 255, 0),
+                    2,
+                )
+            else:
+                # Draw "NO DETECTION" text
+                h, w = result_img.shape[:2]
+                cv2.putText(
+                    result_img,
+                    "NO DETECTION",
+                    (w // 2 - 100, h // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    1.0,
+                    (0, 0, 255),
+                    2,
+                )
 
-        self._result_view.set_image(result_img)
+            self._result_view.set_image(result_img)
 
-        # Update candidate list
-        self._candidate_list.set_candidates(debug.candidates)
+            # Update candidate list
+            self._candidate_list.set_candidates(debug.candidates)
+        except Exception as e:
+            print(f"Refresh display error: {e}")
 
     def _get_candidate_color(self, reason: RejectionReason) -> tuple:
         """Get BGR color for rejection reason."""
