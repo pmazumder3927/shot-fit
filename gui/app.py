@@ -53,6 +53,8 @@ class ProcessingWorker(QThread):
         calibration: CameraCalibration,
         config: Config,
         flip_video: bool = False,
+        start_frame: int = 0,
+        end_frame: int = -1,
     ):
         super().__init__()
 
@@ -60,6 +62,8 @@ class ProcessingWorker(QThread):
         self.calibration = calibration
         self.config = config
         self.flip_video = flip_video
+        self.start_frame = start_frame
+        self.end_frame = end_frame
         self._cancelled = False
 
     def run(self) -> None:
@@ -88,6 +92,8 @@ class ProcessingWorker(QThread):
                 self.config.ball.diameter_m,
                 progress_callback=progress_callback,
                 flip_video=self.flip_video,
+                start_frame=self.start_frame,
+                end_frame=self.end_frame,
             )
 
             if not self._cancelled:
@@ -249,6 +255,9 @@ class MainWindow(QMainWindow):
         self._trajectory_3d.clear()
         self._results_panel.clear()
 
+        # Update frame range controls in parameter panel
+        self._param_panel.set_video_frame_count(frame_count)
+
         # Set frame processor for live preview
         self._video_player.set_frame_processor(self._process_frame_preview)
 
@@ -402,7 +411,14 @@ class MainWindow(QMainWindow):
         if self._worker is not None and self._worker.isRunning():
             return
 
-        self._log_panel.info("Starting video processing...")
+        # Get frame range
+        start_frame = self._param_panel.start_frame
+        end_frame = self._param_panel.end_frame
+
+        if end_frame == -1:
+            self._log_panel.info("Starting video processing (full video)...")
+        else:
+            self._log_panel.info(f"Starting video processing (frames {start_frame}-{end_frame})...")
         self._status_widget.start_processing("Processing video...")
 
         # Create worker
@@ -411,6 +427,8 @@ class MainWindow(QMainWindow):
             self._calibration,
             self._param_panel.config,
             flip_video=self._param_panel.flip_video,
+            start_frame=start_frame,
+            end_frame=end_frame,
         )
 
         self._worker.progress.connect(self._on_processing_progress)

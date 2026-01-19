@@ -107,6 +107,8 @@ class BallTracker:
         ball_diameter_m: float,
         progress_callback: Optional[Callable[[int, int], None]] = None,
         flip_video: bool = False,
+        start_frame: int = 0,
+        end_frame: int = -1,
     ) -> TrackingSession:
         """Process a video file and track the ball.
 
@@ -115,6 +117,8 @@ class BallTracker:
             ball_diameter_m: Real-world ball diameter in meters
             progress_callback: Optional callback(current_frame, total_frames)
             flip_video: Whether to flip video 180 degrees
+            start_frame: First frame to process (0-indexed)
+            end_frame: Last frame to process (-1 means end of video)
 
         Returns:
             TrackingSession with all results
@@ -130,6 +134,10 @@ class BallTracker:
         # Initialize reconstructor
         self._reconstructor = Reconstructor(self.calibration, ball_diameter_m)
 
+        # Reset tracking state
+        self.reset()
+        self.ball_detector.reset_tracking()
+
         # Open video
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
@@ -139,14 +147,24 @@ class BallTracker:
             fps = cap.get(cv2.CAP_PROP_FPS)
             total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
+            # Resolve frame range
+            actual_start = max(0, start_frame)
+            actual_end = total_frames - 1 if end_frame < 0 else min(end_frame, total_frames - 1)
+            frames_to_process = actual_end - actual_start + 1
+
             session = TrackingSession(
                 video_path=str(video_path),
                 fps=fps,
-                total_frames=total_frames,
+                total_frames=frames_to_process,
             )
 
-            frame_number = 0
-            while True:
+            # Seek to start frame if needed
+            if actual_start > 0:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, actual_start)
+
+            frame_number = actual_start
+            processed_count = 0
+            while frame_number <= actual_end:
                 ret, frame = cap.read()
                 if not ret:
                     break
@@ -161,9 +179,10 @@ class BallTracker:
 
                 # Progress callback
                 if progress_callback is not None:
-                    progress_callback(frame_number, total_frames)
+                    progress_callback(processed_count, frames_to_process)
 
                 frame_number += 1
+                processed_count += 1
 
             return session
 

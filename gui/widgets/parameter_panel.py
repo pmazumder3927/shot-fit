@@ -172,6 +172,9 @@ class ParameterPanel(QWidget):
         # Visualization section
         self._add_visualization_section(layout)
 
+        # Processing section (time range)
+        self._add_processing_section(layout)
+
         # Process button
         layout.addSpacing(12)
         self._process_btn = QPushButton("🚀 Process Video")
@@ -444,6 +447,68 @@ class ParameterPanel(QWidget):
 
         layout.addWidget(section)
 
+    def _add_processing_section(self, layout: QVBoxLayout) -> None:
+        """Add processing settings section (time range)."""
+        section = CollapsibleSection("Processing Range")
+
+        # Use full video checkbox
+        self._use_full_video = QCheckBox("Process entire video")
+        self._use_full_video.setChecked(True)
+        self._use_full_video.stateChanged.connect(self._on_range_mode_changed)
+        section.add_widget(self._use_full_video)
+
+        # Start frame
+        row = ParameterRow("Start Frame", "First frame to process")
+        self._start_frame = QSpinBox()
+        self._start_frame.setRange(0, 999999)
+        self._start_frame.setValue(0)
+        self._start_frame.setEnabled(False)
+        self._start_frame.valueChanged.connect(self._on_range_changed)
+        row.add_control(self._start_frame)
+        section.add_widget(row)
+
+        # End frame
+        row = ParameterRow("End Frame", "Last frame to process (-1 for end)")
+        self._end_frame = QSpinBox()
+        self._end_frame.setRange(-1, 999999)
+        self._end_frame.setValue(-1)
+        self._end_frame.setSpecialValueText("End of video")
+        self._end_frame.setEnabled(False)
+        self._end_frame.valueChanged.connect(self._on_range_changed)
+        row.add_control(self._end_frame)
+        section.add_widget(row)
+
+        # Info label showing current selection
+        self._range_info = QLabel("Full video will be processed")
+        self._range_info.setStyleSheet(f"color: {COLORS['text_muted']}; font-size: 11px;")
+        section.add_widget(self._range_info)
+
+        layout.addWidget(section)
+
+    def _on_range_mode_changed(self) -> None:
+        """Handle change between full video and range mode."""
+        use_full = self._use_full_video.isChecked()
+        self._start_frame.setEnabled(not use_full)
+        self._end_frame.setEnabled(not use_full)
+        self._update_range_info()
+
+    def _on_range_changed(self) -> None:
+        """Handle range value change."""
+        self._update_range_info()
+
+    def _update_range_info(self) -> None:
+        """Update the range info label."""
+        if self._use_full_video.isChecked():
+            self._range_info.setText("Full video will be processed")
+        else:
+            start = self._start_frame.value()
+            end = self._end_frame.value()
+            if end == -1:
+                self._range_info.setText(f"Frames {start} to end")
+            else:
+                count = max(0, end - start + 1)
+                self._range_info.setText(f"Frames {start} to {end} ({count} frames)")
+
     def _load_calibration(self) -> None:
         """Load calibration file."""
         path, _ = QFileDialog.getOpenFileName(
@@ -538,6 +603,30 @@ class ParameterPanel(QWidget):
         from pathlib import Path
         self._calib_label.setText(Path(path).name)
         self._calib_label.setStyleSheet(f"color: {COLORS['success']};")
+
+    @property
+    def start_frame(self) -> int:
+        """Get start frame for processing (0 if using full video)."""
+        if self._use_full_video.isChecked():
+            return 0
+        return self._start_frame.value()
+
+    @property
+    def end_frame(self) -> int:
+        """Get end frame for processing (-1 means end of video)."""
+        if self._use_full_video.isChecked():
+            return -1
+        return self._end_frame.value()
+
+    def set_video_frame_count(self, frame_count: int) -> None:
+        """Update frame range controls when video is loaded.
+
+        Args:
+            frame_count: Total number of frames in the video
+        """
+        self._start_frame.setMaximum(max(0, frame_count - 1))
+        self._end_frame.setMaximum(frame_count - 1)
+        self._update_range_info()
 
     def set_hsv_from_color(
         self,
