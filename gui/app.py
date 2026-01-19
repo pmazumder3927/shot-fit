@@ -257,6 +257,9 @@ class MainWindow(QMainWindow):
         self._session = None
         self._trajectory = None
         self._analysis = None
+        self._gravity_rotation = None
+        self._stored_tag_positions = None
+        self._stored_tag_ids = None
         self._trajectory_3d.clear()
         self._results_panel.clear()
 
@@ -501,11 +504,17 @@ class MainWindow(QMainWindow):
             positions_for_display = rotated_positions
             self._gravity_rotation = rotation_matrix
 
-            # Log detected gravity direction
+            # Log detected gravity direction and rotation info
             grav_dir = self._trajectory.gravity_direction
             self._log_panel.info(
                 f"  Detected gravity direction: ({grav_dir[0]:.3f}, {grav_dir[1]:.3f}, {grav_dir[2]:.3f})"
             )
+
+            # Log rotation angle
+            trace = np.trace(rotation_matrix)
+            angle_rad = np.arccos(np.clip((trace - 1) / 2, -1, 1))
+            angle_deg = np.degrees(angle_rad)
+            self._log_panel.info(f"  Coordinate rotation: {angle_deg:.1f}°")
         else:
             # Use standard fitting
             self._gravity_rotation = None
@@ -524,6 +533,13 @@ class MainWindow(QMainWindow):
         self._log_panel.info(f"  RMS = {self._trajectory.residual_rms * 1000:.2f} mm")
         self._log_panel.info(f"  Gravity = {self._trajectory.gravity:.3f} m/s²")
 
+        # Log initial velocity for debugging trajectory shape
+        v0 = self._trajectory.initial_velocity
+        speed = np.linalg.norm(v0)
+        self._log_panel.debug(
+            f"  Initial velocity: ({v0[0]:.2f}, {v0[1]:.2f}, {v0[2]:.2f}) m/s, |v|={speed:.2f} m/s"
+        )
+
         # Analyze trajectory
         analyzer = TrajectoryAnalyzer()
         self._analysis = analyzer.analyze(self._trajectory)
@@ -537,8 +553,8 @@ class MainWindow(QMainWindow):
         )
         self._trajectory_3d.set_fitted_trajectory(self._trajectory)
 
-        # Get tag positions for 3D visualization
-        self._update_tag_3d_positions()
+        # Get tag positions for 3D visualization (force recompute with current rotation)
+        self._update_tag_3d_positions(force_recompute=True)
 
         self._results_panel.set_results(self._trajectory, self._analysis)
 
