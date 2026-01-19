@@ -24,7 +24,7 @@ DARK_STYLESHEET = f"""
 QMainWindow, QWidget {{
     background-color: {COLORS["bg_primary"]};
     color: {COLORS["text_primary"]};
-    font-family: "Segoe UI", "SF Pro Display", -apple-system, sans-serif;
+    font-family: -apple-system, "SF Pro Display", "Segoe UI", sans-serif;
     font-size: 13px;
 }}
 

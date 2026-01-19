@@ -25,6 +25,7 @@ from gui.widgets.parameter_panel import ParameterPanel
 from gui.widgets.visualization_3d import Trajectory3DWidget
 from gui.widgets.log_panel import LogPanel, ProcessingStatus
 from gui.widgets.results_panel import ResultsPanel
+from gui.widgets.detection_tuner import DetectionTunerWidget
 
 from calibration.camera import CameraCalibration
 from config import Config
@@ -153,9 +154,13 @@ class MainWindow(QMainWindow):
 
         main_layout.addLayout(center_layout, 1)
 
-        # Right panel - Tabs for 3D view, results, and log
+        # Right panel - Tabs for detection tuner, 3D view, results, and log
         right_tabs = QTabWidget()
-        right_tabs.setFixedWidth(400)
+        right_tabs.setFixedWidth(500)
+
+        # Detection tuner tab (first for easy access during tuning)
+        self._detection_tuner = DetectionTunerWidget()
+        right_tabs.addTab(self._detection_tuner, "Tuner")
 
         # 3D visualization tab
         self._trajectory_3d = Trajectory3DWidget()
@@ -221,9 +226,11 @@ class MainWindow(QMainWindow):
     def _on_calibration_loaded(self, path: str) -> None:
         """Handle calibration loaded."""
         try:
-            self._calibration = CameraCalibration.from_opencv_file(path)
+            self._calibration = CameraCalibration.from_file(path)
             self._log_panel.success(f"Loaded calibration: {Path(path).name}")
             self._log_panel.info(f"  Focal length: {self._calibration.focal_length:.1f} px")
+            if self._calibration.image_size:
+                self._log_panel.info(f"  Image size: {self._calibration.image_size[0]}x{self._calibration.image_size[1]}")
             self._status_bar.showMessage("Calibration loaded successfully")
         except Exception as e:
             self._log_panel.error(f"Failed to load calibration: {e}")
@@ -240,6 +247,9 @@ class MainWindow(QMainWindow):
         # Clear cache to force re-detection with new params
         self._detection_cache.clear()
 
+        # Update detection tuner with new config
+        self._detection_tuner.set_config(self._param_panel.config.ball)
+
         # Refresh display
         self._video_player.refresh_display()
 
@@ -249,6 +259,11 @@ class MainWindow(QMainWindow):
         if self._trajectory is not None and self._video_player.fps > 0:
             time = frame_idx / self._video_player.fps
             self._trajectory_3d.set_current_time(time)
+
+        # Update detection tuner with current frame
+        current_frame = self._video_player.current_frame
+        if current_frame is not None:
+            self._detection_tuner.set_frame(current_frame)
 
     def _process_frame_preview(
         self, frame: np.ndarray, frame_idx: int

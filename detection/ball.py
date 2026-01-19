@@ -1,12 +1,62 @@
 """Yellow ball detection using HSV color filtering and contour analysis."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from enum import Enum
 from typing import List, Optional, Tuple
 
 import cv2
 import numpy as np
 
 from config import BallConfig, DEFAULT_CONFIG
+
+
+class RejectionReason(Enum):
+    """Reasons why a candidate was rejected."""
+    ACCEPTED = "Accepted"
+    AREA_TOO_SMALL = "Area too small"
+    LOW_CIRCULARITY = "Low circularity"
+    RADIUS_TOO_SMALL = "Radius too small"
+    RADIUS_TOO_LARGE = "Radius too large"
+
+
+@dataclass
+class CandidateInfo:
+    """Information about a detection candidate (accepted or rejected)."""
+    center: Tuple[float, float]  # (x, y) in pixels
+    radius_px: float
+    area: float
+    circularity: float
+    confidence: float
+    rejection_reason: RejectionReason
+    contour: Optional[np.ndarray] = None
+
+
+@dataclass
+class DetectionDebugInfo:
+    """Debug information from ball detection."""
+    # Intermediate images
+    hsv_mask: np.ndarray  # Binary mask after HSV filtering
+    morphed_mask: np.ndarray  # Mask after morphological operations
+
+    # All candidates with their status
+    candidates: List[CandidateInfo] = field(default_factory=list)
+
+    # Detection parameters used
+    hsv_lower: Tuple[int, int, int] = (0, 0, 0)
+    hsv_upper: Tuple[int, int, int] = (180, 255, 255)
+    min_area: int = 100
+    min_circularity: float = 0.7
+    expected_radius: Optional[float] = None
+
+    @property
+    def accepted_candidates(self) -> List[CandidateInfo]:
+        """Get only accepted candidates."""
+        return [c for c in self.candidates if c.rejection_reason == RejectionReason.ACCEPTED]
+
+    @property
+    def rejected_candidates(self) -> List[CandidateInfo]:
+        """Get only rejected candidates."""
+        return [c for c in self.candidates if c.rejection_reason != RejectionReason.ACCEPTED]
 
 
 @dataclass
@@ -311,5 +361,178 @@ class BallDetector:
             color,
             1,
         )
+
+        return output
+
+    def detect_with_debug(
+        self,
+        image: np.ndarray,
+        expected_radius_px: Optional[float] = None,
+    ) -> Tuple[Optional[BallDetection], DetectionDebugInfo]:
+        """Detect ball with full debug information.
+
+        Args:
+            image: Input image (BGR)
+            expected_radius_px: Expected ball radius in pixels
+
+        Returns:
+            Tuple of (best detection or None, debug info)
+        """
+        # Convert to HSV
+        hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+
+        # Create raw HSV mask (before morphological operations)
+        hsv_mask = cv2.inRange(
+            hsv,
+            np.array(self.config.hsv_lower),
+            np.array(self.config.hsv_upper),
+        )
+
+        # Apply morphological operations
+        kernel = cv2.getStructuringElement(
+            cv2.MORPH_ELLIPSE,
+            (self.config.morph_kernel_size, self.config.morph_kernel_size),
+        )
+        morphed_mask = cv2.erode(hsv_mask.copy(), kernel, iterations=1)
+        morphed_mask = cv2.dilate(morphed_mask, kernel, iterations=2)
+
+        # Initialize debug info
+        debug_info = DetectionDebugInfo(
+            hsv_mask=hsv_mask,
+            morphed_mask=morphed_mask,
+            hsv_lower=self.config.hsv_lower,
+            hsv_upper=self.config.hsv_upper,
+            min_area=self.config.min_contour_area,
+            min_circularity=self.config.min_circularity,
+            expected_radius=expected_radius_px,
+        )
+
+        # Find contours
+        contours, _ = cv2.findContours(
+            morphed_mask,
+            cv2.RETR_EXTERNAL,
+            cv2.CHAIN_APPROX_SIMPLE,
+        )
+
+        accepted_detections = []
+
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            (cx, cy), radius = cv2.minEnclosingCircle(contour)
+
+            # Calculate circularity
+            circularity = self._compute_circularity(contour, radius) if radius > 0 else 0
+
+            # Determine rejection reason
+            rejection_reason = RejectionReason.ACCEPTED
+            confidence = 0.0
+
+            if area < self.config.min_contour_area:
+                rejection_reason = RejectionReason.AREA_TOO_SMALL
+            elif circularity < self.config.min_circularity:
+                rejection_reason = RejectionReason.LOW_CIRCULARITY
+            elif expected_radius_px is not None:
+                min_r = expected_radius_px * self.config.min_radius_ratio
+                max_r = expected_radius_px * self.config.max_radius_ratio
+                if radius < min_r:
+                    rejection_reason = RejectionReason.RADIUS_TOO_SMALL
+                elif radius > max_r:
+                    rejection_reason = RejectionReason.RADIUS_TOO_LARGE
+
+            # Calculate confidence for accepted candidates
+            if rejection_reason == RejectionReason.ACCEPTED:
+                confidence = self._compute_confidence(
+                    circularity, radius, expected_radius_px
+                )
+
+            candidate = CandidateInfo(
+                center=(cx, cy),
+                radius_px=radius,
+                area=area,
+                circularity=circularity,
+                confidence=confidence,
+                rejection_reason=rejection_reason,
+                contour=contour,
+            )
+            debug_info.candidates.append(candidate)
+
+            if rejection_reason == RejectionReason.ACCEPTED:
+                accepted_detections.append(
+                    BallDetection(
+                        center=np.array([cx, cy]),
+                        radius_px=radius,
+                        confidence=confidence,
+                        contour=contour,
+                    )
+                )
+
+        # Return best detection
+        if not accepted_detections:
+            return None, debug_info
+
+        best = max(accepted_detections, key=lambda d: d.confidence)
+        self._last_radius = best.radius_px
+        return best, debug_info
+
+    def draw_debug_overlay(
+        self,
+        image: np.ndarray,
+        debug_info: DetectionDebugInfo,
+        show_rejected: bool = True,
+    ) -> np.ndarray:
+        """Draw debug overlay showing all candidates.
+
+        Args:
+            image: Input image (BGR)
+            debug_info: Debug information from detect_with_debug
+            show_rejected: Whether to show rejected candidates
+
+        Returns:
+            Image with debug overlay
+        """
+        output = image.copy()
+
+        # Color scheme for different rejection reasons
+        colors = {
+            RejectionReason.ACCEPTED: (0, 255, 0),  # Green
+            RejectionReason.AREA_TOO_SMALL: (128, 128, 128),  # Gray
+            RejectionReason.LOW_CIRCULARITY: (0, 165, 255),  # Orange
+            RejectionReason.RADIUS_TOO_SMALL: (255, 0, 255),  # Magenta
+            RejectionReason.RADIUS_TOO_LARGE: (255, 0, 0),  # Blue
+        }
+
+        for candidate in debug_info.candidates:
+            if not show_rejected and candidate.rejection_reason != RejectionReason.ACCEPTED:
+                continue
+
+            color = colors.get(candidate.rejection_reason, (255, 255, 255))
+            center = (int(candidate.center[0]), int(candidate.center[1]))
+            radius = max(int(candidate.radius_px), 5)
+
+            # Draw circle
+            thickness = 2 if candidate.rejection_reason == RejectionReason.ACCEPTED else 1
+            cv2.circle(output, center, radius, color, thickness)
+
+            # Draw center
+            cv2.circle(output, center, 3, color, -1)
+
+            # Draw label
+            label = f"{candidate.rejection_reason.value}"
+            if candidate.rejection_reason == RejectionReason.ACCEPTED:
+                label = f"OK {candidate.confidence:.0%}"
+            elif candidate.rejection_reason == RejectionReason.LOW_CIRCULARITY:
+                label = f"circ={candidate.circularity:.2f}"
+            elif candidate.rejection_reason == RejectionReason.AREA_TOO_SMALL:
+                label = f"area={int(candidate.area)}"
+
+            cv2.putText(
+                output,
+                label,
+                (center[0] + radius + 3, center[1]),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.4,
+                color,
+                1,
+            )
 
         return output

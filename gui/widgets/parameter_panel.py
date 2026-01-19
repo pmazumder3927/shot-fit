@@ -301,6 +301,26 @@ class ParameterPanel(QWidget):
         row.add_control(self._min_circularity)
         section.add_widget(row)
 
+        # Morph kernel size
+        row = ParameterRow("Morph Kernel", "Morphological operation kernel size")
+        self._morph_kernel = QSpinBox()
+        self._morph_kernel.setRange(1, 21)
+        self._morph_kernel.setSingleStep(2)
+        self._morph_kernel.setValue(self._config.ball.morph_kernel_size)
+        self._morph_kernel.valueChanged.connect(self._on_param_changed)
+        row.add_control(self._morph_kernel)
+        section.add_widget(row)
+
+        # Min contour area
+        row = ParameterRow("Min Area", "Minimum contour area (pixels)")
+        self._min_area = QSpinBox()
+        self._min_area.setRange(10, 5000)
+        self._min_area.setSingleStep(50)
+        self._min_area.setValue(self._config.ball.min_contour_area)
+        self._min_area.valueChanged.connect(self._on_param_changed)
+        row.add_control(self._min_area)
+        section.add_widget(row)
+
         layout.addWidget(section)
 
     def _add_apriltag_section(self, layout: QVBoxLayout) -> None:
@@ -409,7 +429,7 @@ class ParameterPanel(QWidget):
             self,
             "Open Calibration File",
             "",
-            "Calibration Files (*.yaml *.yml *.xml);;All Files (*)",
+            "Calibration Files (*.json *.yaml *.yml *.xml);;JSON Files (*.json);;YAML Files (*.yaml *.yml);;XML Files (*.xml);;All Files (*)",
         )
         if path:
             self._calibration_path = path
@@ -443,6 +463,8 @@ class ParameterPanel(QWidget):
             self._val_max.value(),
         )
         self._config.ball.min_circularity = self._min_circularity.value()
+        self._config.ball.morph_kernel_size = self._morph_kernel.value()
+        self._config.ball.min_contour_area = self._min_area.value()
 
         # AprilTag config
         self._config.apriltag.tag_size_m = self._tag_size.value()

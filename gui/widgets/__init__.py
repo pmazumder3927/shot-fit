@@ -5,6 +5,7 @@ from .parameter_panel import ParameterPanel
 from .visualization_3d import Trajectory3DWidget
 from .log_panel import LogPanel
 from .results_panel import ResultsPanel
+from .detection_tuner import DetectionTunerWidget
 
 __all__ = [
     "VideoPlayerWidget",
@@ -12,4 +13,5 @@ __all__ = [
     "Trajectory3DWidget",
     "LogPanel",
     "ResultsPanel",
+    "DetectionTunerWidget",
 ]

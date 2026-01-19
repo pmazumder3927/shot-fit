@@ -1,5 +1,6 @@
 """Camera calibration loader and utilities."""
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional, Tuple
@@ -115,6 +116,121 @@ class CameraCalibration:
 
         finally:
             fs.release()
+
+    @classmethod
+    def from_json_file(cls, filepath: str | Path) -> "CameraCalibration":
+        """Load calibration from JSON file.
+
+        Supports the calibration JSON format with opencv-matrix style data arrays.
+
+        Args:
+            filepath: Path to JSON calibration file
+
+        Returns:
+            CameraCalibration instance
+
+        Raises:
+            FileNotFoundError: If calibration file doesn't exist
+            ValueError: If required calibration data is missing
+        """
+        filepath = Path(filepath)
+        if not filepath.exists():
+            raise FileNotFoundError(f"Calibration file not found: {filepath}")
+
+        with open(filepath, "r") as f:
+            data = json.load(f)
+
+        # Parse camera matrix
+        camera_matrix = None
+        for key in ["camera_matrix", "K", "cameraMatrix", "intrinsic_matrix"]:
+            if key in data:
+                mat_data = data[key]
+                if isinstance(mat_data, dict) and "data" in mat_data:
+                    # OpenCV-matrix style format
+                    rows = mat_data.get("rows", 3)
+                    cols = mat_data.get("cols", 3)
+                    camera_matrix = np.array(mat_data["data"], dtype=np.float64).reshape(rows, cols)
+                elif isinstance(mat_data, list):
+                    camera_matrix = np.array(mat_data, dtype=np.float64).reshape(3, 3)
+                break
+
+        if camera_matrix is None:
+            raise ValueError(
+                "Camera matrix not found. Expected one of: "
+                "camera_matrix, K, cameraMatrix, intrinsic_matrix"
+            )
+
+        # Parse distortion coefficients
+        dist_coeffs = None
+        for key in ["distortion_coefficients", "dist_coeffs", "D", "distCoeffs"]:
+            if key in data:
+                dist_data = data[key]
+                if isinstance(dist_data, dict) and "data" in dist_data:
+                    dist_coeffs = np.array(dist_data["data"], dtype=np.float64).flatten()
+                elif isinstance(dist_data, list):
+                    dist_coeffs = np.array(dist_data, dtype=np.float64).flatten()
+                break
+
+        if dist_coeffs is None:
+            dist_coeffs = np.zeros(5)
+
+        # Parse image size
+        image_size = None
+        if "img_size" in data:
+            size_data = data["img_size"]
+            if isinstance(size_data, dict) and "data" in size_data:
+                size_arr = size_data["data"]
+                image_size = (int(size_arr[0]), int(size_arr[1]))
+            elif isinstance(size_data, list):
+                image_size = (int(size_data[0]), int(size_data[1]))
+        elif "image_width" in data and "image_height" in data:
+            image_size = (int(data["image_width"]), int(data["image_height"]))
+
+        return cls(
+            camera_matrix=camera_matrix,
+            dist_coeffs=dist_coeffs,
+            image_size=image_size,
+        )
+
+    @classmethod
+    def from_file(cls, filepath: str | Path) -> "CameraCalibration":
+        """Load calibration from file, auto-detecting format.
+
+        Supports:
+        - JSON files (.json)
+        - OpenCV YAML/XML files (.yaml, .yml, .xml)
+
+        Args:
+            filepath: Path to calibration file
+
+        Returns:
+            CameraCalibration instance
+
+        Raises:
+            FileNotFoundError: If calibration file doesn't exist
+            ValueError: If file format is unknown or data is missing
+        """
+        filepath = Path(filepath)
+        suffix = filepath.suffix.lower()
+
+        if suffix == ".json":
+            return cls.from_json_file(filepath)
+        elif suffix in (".yaml", ".yml", ".xml"):
+            return cls.from_opencv_file(filepath)
+        else:
+            # Try to detect format from content
+            try:
+                with open(filepath, "r") as f:
+                    content = f.read(100)
+                if content.strip().startswith("{"):
+                    return cls.from_json_file(filepath)
+                else:
+                    return cls.from_opencv_file(filepath)
+            except Exception:
+                raise ValueError(
+                    f"Unknown calibration file format: {suffix}. "
+                    "Supported: .json, .yaml, .yml, .xml"
+                )
 
     def undistort_points(self, points: np.ndarray) -> np.ndarray:
         """Undistort 2D image points.
