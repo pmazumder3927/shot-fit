@@ -10,6 +10,7 @@ import numpy as np
 
 from physics.parabola import FittedTrajectory
 from physics.trajectory import TrajectoryAnalysis
+from physics.aerodynamics import AeroFittedTrajectory
 from tracking.tracker import TrackingSession
 
 
@@ -46,17 +47,24 @@ class TrajectoryExporter:
         ball_diameter_m: float = 0.14986,
         tag_size_m: float = 0.1651,
         slowmo_factor: float = 1.0,
+        aero_trajectory: Optional[AeroFittedTrajectory] = None,
+        launcher_settings: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Export trajectory data to JSON file.
 
         Args:
             output_path: Path to output JSON file
             session: Tracking session with raw detections
-            fitted_trajectory: Optional fitted trajectory
+            fitted_trajectory: Optional fitted trajectory (vacuum parabola)
             analysis: Optional trajectory analysis
             ball_diameter_m: Ball diameter in meters
             tag_size_m: AprilTag size in meters
             slowmo_factor: Slow-motion factor (recording FPS / playback FPS)
+            aero_trajectory: Optional aerodynamic fitted trajectory
+            launcher_settings: Optional launcher settings dict with keys:
+                - flywheel_rpm: Flywheel RPM
+                - flywheel_diameter_m: Flywheel diameter
+                - hood_pitch_deg: Hood pitch angle
         """
         data = self._build_export_data(
             session=session,
@@ -65,6 +73,8 @@ class TrajectoryExporter:
             ball_diameter_m=ball_diameter_m,
             tag_size_m=tag_size_m,
             slowmo_factor=slowmo_factor,
+            aero_trajectory=aero_trajectory,
+            launcher_settings=launcher_settings,
         )
 
         output_path = Path(output_path)
@@ -111,6 +121,8 @@ class TrajectoryExporter:
         ball_diameter_m: float,
         tag_size_m: float,
         slowmo_factor: float = 1.0,
+        aero_trajectory: Optional[AeroFittedTrajectory] = None,
+        launcher_settings: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Build the export data structure."""
         data: Dict[str, Any] = {
@@ -129,6 +141,14 @@ class TrajectoryExporter:
             data["derived_quantities"] = self._build_derived_quantities(
                 analysis
             )
+
+        if launcher_settings is not None:
+            data["launcher_settings"] = self._build_launcher_settings(
+                launcher_settings
+            )
+
+        if aero_trajectory is not None:
+            data["aerodynamic_fit"] = self._build_aero_fit(aero_trajectory)
 
         return data
 
@@ -239,6 +259,56 @@ class TrajectoryExporter:
             quantities["impact_speed_mps"] = round(analysis.impact_speed_mps, 4)
 
         return quantities
+
+    def _build_launcher_settings(
+        self,
+        settings: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Build launcher settings section."""
+        result: Dict[str, Any] = {}
+
+        if "flywheel_rpm" in settings and settings["flywheel_rpm"] is not None:
+            result["flywheel_rpm"] = round(settings["flywheel_rpm"], 1)
+
+        if "flywheel_diameter_m" in settings and settings["flywheel_diameter_m"] is not None:
+            result["flywheel_diameter_m"] = round(settings["flywheel_diameter_m"], 4)
+
+        if "hood_pitch_deg" in settings and settings["hood_pitch_deg"] is not None:
+            result["hood_pitch_deg"] = round(settings["hood_pitch_deg"], 1)
+
+        if "azimuth_deg" in settings and settings["azimuth_deg"] is not None:
+            result["azimuth_deg"] = round(settings["azimuth_deg"], 1)
+
+        return result
+
+    def _build_aero_fit(
+        self,
+        aero: AeroFittedTrajectory,
+    ) -> Dict[str, Any]:
+        """Build aerodynamic fit section."""
+        result: Dict[str, Any] = {
+            "drag_coefficient": round(aero.drag_coefficient, 4),
+            "magnus_coefficient": round(aero.magnus_coefficient, 4),
+            "initial_spin_rpm": round(aero.spin_magnitude_rpm, 1),
+            "spin_vector_rad_s": [round(x, 4) for x in aero.spin_vector],
+            "r_squared": round(aero.r_squared, 6),
+            "residual_rms_m": round(aero.residual_rms, 6),
+            "num_points_used": aero.num_points,
+        }
+
+        if aero.vacuum_residual_rms is not None:
+            result["vacuum_residual_rms_m"] = round(aero.vacuum_residual_rms, 6)
+            # Improvement ratio
+            if aero.vacuum_residual_rms > 0:
+                improvement = 1.0 - (aero.residual_rms / aero.vacuum_residual_rms)
+                result["rms_improvement_pct"] = round(improvement * 100, 1)
+
+        # Ball properties used
+        result["ball_diameter_m"] = round(aero.aero_params.diameter_m, 4)
+        result["ball_mass_kg"] = round(aero.aero_params.mass_kg, 4)
+        result["air_density_kg_m3"] = round(aero.aero_params.rho, 4)
+
+        return result
 
 
 def load_trajectory_json(filepath: str | Path) -> Dict[str, Any]:

@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
 from gui.theme import COLORS
 from physics.parabola import FittedTrajectory
 from physics.trajectory import TrajectoryAnalysis
+from physics.aerodynamics import AeroFittedTrajectory
 
 
 class StatCard(QWidget):
@@ -111,6 +112,7 @@ class ResultsPanel(QWidget):
 
         self._trajectory: Optional[FittedTrajectory] = None
         self._analysis: Optional[TrajectoryAnalysis] = None
+        self._aero_trajectory: Optional[AeroFittedTrajectory] = None
 
         self._setup_ui()
 
@@ -210,6 +212,70 @@ class ResultsPanel(QWidget):
         self._init_vel_label.setStyleSheet(f"color: {COLORS['text_secondary']}; font-family: 'Menlo', 'Monaco', 'Courier New';")
         layout.addWidget(self._init_vel_label)
 
+        # Aerodynamics section (hidden by default)
+        self._aero_section = QWidget()
+        aero_layout = QVBoxLayout(self._aero_section)
+        aero_layout.setContentsMargins(0, 8, 0, 0)
+        aero_layout.setSpacing(8)
+
+        aero_label = QLabel("Aerodynamic Fit")
+        aero_label.setStyleSheet(f"font-weight: 500; color: {COLORS['text_secondary']};")
+        aero_layout.addWidget(aero_label)
+
+        aero_grid = QGridLayout()
+        aero_grid.setSpacing(8)
+
+        self._cd_card = StatCard("Drag (Cd)", "--", "")
+        aero_grid.addWidget(self._cd_card, 0, 0)
+
+        self._cm_card = StatCard("Magnus (Cm)", "--", "")
+        aero_grid.addWidget(self._cm_card, 0, 1)
+
+        self._spin_card = StatCard("Spin Rate", "--", "RPM")
+        aero_grid.addWidget(self._spin_card, 1, 0)
+
+        self._aero_rms_card = StatCard("Aero RMS", "--", "mm")
+        aero_grid.addWidget(self._aero_rms_card, 1, 1)
+
+        aero_layout.addLayout(aero_grid)
+
+        self._improvement_label = QLabel("Improvement vs vacuum: --")
+        self._improvement_label.setStyleSheet(f"color: {COLORS['text_muted']}; font-size: 11px;")
+        aero_layout.addWidget(self._improvement_label)
+
+        self._aero_section.setVisible(False)
+        layout.addWidget(self._aero_section)
+
+        # Simulation comparison section (hidden by default)
+        self._sim_section = QWidget()
+        sim_layout = QVBoxLayout(self._sim_section)
+        sim_layout.setContentsMargins(0, 8, 0, 0)
+        sim_layout.setSpacing(8)
+
+        sim_label = QLabel("Simulation vs Actual")
+        sim_label.setStyleSheet(f"font-weight: 500; color: {COLORS['text_secondary']};")
+        sim_layout.addWidget(sim_label)
+
+        sim_grid = QGridLayout()
+        sim_grid.setSpacing(8)
+
+        self._sim_speed_card = StatCard("Sim Speed", "--", "m/s")
+        sim_grid.addWidget(self._sim_speed_card, 0, 0)
+
+        self._sim_angle_card = StatCard("Sim Angle", "--", "deg")
+        sim_grid.addWidget(self._sim_angle_card, 0, 1)
+
+        self._sim_range_card = StatCard("Sim Range", "--", "m")
+        sim_grid.addWidget(self._sim_range_card, 1, 0)
+
+        self._sim_error_card = StatCard("Range Error", "--", "m")
+        sim_grid.addWidget(self._sim_error_card, 1, 1)
+
+        sim_layout.addLayout(sim_grid)
+
+        self._sim_section.setVisible(False)
+        layout.addWidget(self._sim_section)
+
         # Export section
         layout.addSpacing(8)
 
@@ -300,10 +366,44 @@ class ResultsPanel(QWidget):
         self._export_json_btn.setEnabled(True)
         self._export_video_btn.setEnabled(True)
 
+    def set_aero_results(
+        self,
+        aero_trajectory: AeroFittedTrajectory,
+    ) -> None:
+        """Update displayed aerodynamic results.
+
+        Args:
+            aero_trajectory: Aerodynamic fitted trajectory
+        """
+        self._aero_trajectory = aero_trajectory
+        self._aero_section.setVisible(True)
+
+        # Update cards
+        self._cd_card.set_value(f"{aero_trajectory.drag_coefficient:.3f}")
+        self._cm_card.set_value(f"{aero_trajectory.magnus_coefficient:.3f}")
+        self._spin_card.set_value(f"{aero_trajectory.spin_magnitude_rpm:.0f}")
+        self._aero_rms_card.set_value(f"{aero_trajectory.residual_rms * 1000:.1f}")
+
+        # Highlight good fits
+        self._aero_rms_card.set_highlight(aero_trajectory.residual_rms < 0.01)
+
+        # Show improvement
+        if aero_trajectory.vacuum_residual_rms is not None:
+            improvement = (1 - aero_trajectory.residual_rms / aero_trajectory.vacuum_residual_rms) * 100
+            if improvement > 0:
+                self._improvement_label.setText(f"Improvement vs vacuum: {improvement:.1f}%")
+                self._improvement_label.setStyleSheet(f"color: {COLORS['success']}; font-size: 11px;")
+            else:
+                self._improvement_label.setText(f"Improvement vs vacuum: {improvement:.1f}% (vacuum better)")
+                self._improvement_label.setStyleSheet(f"color: {COLORS['warning']}; font-size: 11px;")
+        else:
+            self._improvement_label.setText("Improvement vs vacuum: --")
+
     def clear(self) -> None:
         """Clear all results."""
         self._trajectory = None
         self._analysis = None
+        self._aero_trajectory = None
 
         # Reset all cards
         for card in [
@@ -324,6 +424,18 @@ class ResultsPanel(QWidget):
 
         self._init_pos_label.setText("Position: --")
         self._init_vel_label.setText("Velocity: --")
+
+        # Clear aero section
+        self._aero_section.setVisible(False)
+        self._cd_card.set_value("--")
+        self._cm_card.set_value("--")
+        self._spin_card.set_value("--")
+        self._aero_rms_card.set_value("--")
+        self._aero_rms_card.set_highlight(False)
+        self._improvement_label.setText("Improvement vs vacuum: --")
+
+        # Clear simulation section
+        self.clear_simulation()
 
         self._export_json_btn.setEnabled(False)
         self._export_video_btn.setEnabled(False)
@@ -360,3 +472,46 @@ class ResultsPanel(QWidget):
     def analysis(self) -> Optional[TrajectoryAnalysis]:
         """Get current analysis."""
         return self._analysis
+
+    @property
+    def aero_trajectory(self) -> Optional[AeroFittedTrajectory]:
+        """Get current aerodynamic trajectory."""
+        return self._aero_trajectory
+
+    def set_simulation_comparison(
+        self,
+        sim_speed: float,
+        sim_angle: float,
+        sim_range: float,
+        actual_range: Optional[float] = None,
+    ) -> None:
+        """Set simulation comparison results.
+
+        Args:
+            sim_speed: Simulated launch speed (m/s)
+            sim_angle: Simulated launch angle (deg)
+            sim_range: Simulated range (m)
+            actual_range: Actual measured range (m) for error calculation
+        """
+        self._sim_section.setVisible(True)
+
+        self._sim_speed_card.set_value(f"{sim_speed:.2f}")
+        self._sim_angle_card.set_value(f"{sim_angle:.1f}")
+        self._sim_range_card.set_value(f"{sim_range:.2f}")
+
+        if actual_range is not None:
+            error = sim_range - actual_range
+            self._sim_error_card.set_value(f"{error:+.2f}")
+            # Highlight if error is small
+            self._sim_error_card.set_highlight(abs(error) < 0.1)
+        else:
+            self._sim_error_card.set_value("--")
+
+    def clear_simulation(self) -> None:
+        """Clear simulation comparison results."""
+        self._sim_section.setVisible(False)
+        self._sim_speed_card.set_value("--")
+        self._sim_angle_card.set_value("--")
+        self._sim_range_card.set_value("--")
+        self._sim_error_card.set_value("--")
+        self._sim_error_card.set_highlight(False)

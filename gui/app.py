@@ -18,6 +18,7 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QStatusBar,
     QSizePolicy,
+    QFileDialog,
 )
 
 from gui.theme import DARK_STYLESHEET, COLORS
@@ -36,6 +37,9 @@ from tracking.reconstruction import Reconstructor
 from tracking.tracker import BallTracker, TrackingSession
 from physics.parabola import ParabolaFitter, FittedTrajectory
 from physics.trajectory import TrajectoryAnalyzer, TrajectoryAnalysis
+from physics.aerodynamics import AeroParams, AeroSimulator, AeroFitter, AeroFittedTrajectory
+from physics.launcher import LauncherParams, LauncherModel, InitialState
+from physics.calibration import CalibrationManager, CalibrationState
 from output.json_export import TrajectoryExporter
 from utils.video_metadata import detect_slowmo_factor
 
@@ -122,6 +126,7 @@ class MainWindow(QMainWindow):
         self._session: Optional[TrackingSession] = None
         self._trajectory: Optional[FittedTrajectory] = None
         self._analysis: Optional[TrajectoryAnalysis] = None
+        self._aero_trajectory: Optional[AeroFittedTrajectory] = None
         self._worker: Optional[ProcessingWorker] = None
         self._gravity_rotation: Optional[np.ndarray] = None  # Rotation matrix for gravity alignment
         self._stored_tag_positions: Optional[List[np.ndarray]] = None  # Tag positions from processing
@@ -239,6 +244,8 @@ class MainWindow(QMainWindow):
         self._param_panel.calibration_loaded.connect(self._on_calibration_loaded)
         self._param_panel.parameters_changed.connect(self._on_params_changed)
         self._param_panel.process_requested.connect(self._start_processing)
+        self._param_panel.simulate_requested.connect(self._simulate_trajectory)
+        self._param_panel.joint_calibration_requested.connect(self._run_joint_calibration)
 
         # Processing status
         self._status_widget.cancelled.connect(self._cancel_processing)
@@ -258,6 +265,7 @@ class MainWindow(QMainWindow):
         self._session = None
         self._trajectory = None
         self._analysis = None
+        self._aero_trajectory = None
         self._gravity_rotation = None
         self._stored_tag_positions = None
         self._stored_tag_ids = None
@@ -569,6 +577,40 @@ class MainWindow(QMainWindow):
         self._log_panel.info(f"  Launch speed = {self._analysis.launch_speed_mps:.2f} m/s")
         self._log_panel.info(f"  Launch angle = {self._analysis.launch_angle_deg:.1f}°")
 
+        # Optional aerodynamic fitting
+        self._aero_trajectory = None
+        if self._param_panel.use_aero_model:
+            self._log_panel.info("Fitting aerodynamic model...")
+
+            aero_config = config.aero
+            base_aero = AeroParams(
+                diameter_m=config.ball.diameter_m,
+                mass_kg=aero_config.ball_mass_kg,
+                drag_coefficient=aero_config.default_drag_coefficient,
+                magnus_coefficient=aero_config.default_magnus_coefficient,
+                gravity=config.physics.gravity,
+            )
+
+            aero_fitter = AeroFitter(config.physics, base_aero)
+            self._aero_trajectory = aero_fitter.fit(
+                times,
+                positions_for_display,
+                fit_spin=aero_config.fit_spin,
+                fit_drag=aero_config.fit_drag,
+                fit_magnus=aero_config.fit_magnus,
+            )
+
+            if self._aero_trajectory is not None:
+                self._log_panel.info(f"  Cd = {self._aero_trajectory.drag_coefficient:.3f}")
+                self._log_panel.info(f"  Cm = {self._aero_trajectory.magnus_coefficient:.3f}")
+                self._log_panel.info(f"  Spin = {self._aero_trajectory.spin_magnitude_rpm:.0f} RPM")
+                self._log_panel.info(f"  RMS = {self._aero_trajectory.residual_rms * 1000:.2f} mm")
+                if self._aero_trajectory.vacuum_residual_rms:
+                    improvement = (1 - self._aero_trajectory.residual_rms / self._aero_trajectory.vacuum_residual_rms) * 100
+                    self._log_panel.info(f"  Improvement: {improvement:.1f}%")
+            else:
+                self._log_panel.warning("  Aerodynamic fitting failed")
+
         # Update visualizations with (possibly rotated) positions
         self._trajectory_3d.set_raw_positions(
             positions_for_display, session.confidences, session.frame_indices
@@ -579,6 +621,9 @@ class MainWindow(QMainWindow):
         self._update_tag_3d_positions(force_recompute=True)
 
         self._results_panel.set_results(self._trajectory, self._analysis)
+        if self._aero_trajectory is not None:
+            self._results_panel.set_aero_results(self._aero_trajectory)
+            self._trajectory_3d.set_aero_trajectory(self._aero_trajectory)
 
         self._status_widget.finish_processing(True, "Complete")
         self._status_bar.showMessage(
@@ -675,6 +720,7 @@ class MainWindow(QMainWindow):
             try:
                 exporter = TrajectoryExporter()
                 config = self._param_panel.config
+                launcher_settings = self._param_panel.get_launcher_settings()
                 exporter.export(
                     path,
                     self._session,
@@ -683,6 +729,8 @@ class MainWindow(QMainWindow):
                     ball_diameter_m=config.ball.diameter_m,
                     tag_size_m=config.apriltag.tag_size_m,
                     slowmo_factor=config.physics.slowmo_factor,
+                    aero_trajectory=self._aero_trajectory,
+                    launcher_settings=launcher_settings,
                 )
                 self._log_panel.success(f"Exported to: {path}")
             except Exception as e:
@@ -769,6 +817,212 @@ class MainWindow(QMainWindow):
             cv2.circle(output, center, 3, (0, 0, 255), -1)
 
         return output
+
+    def _simulate_trajectory(self) -> None:
+        """Simulate trajectory from launcher settings."""
+        # Get launcher settings
+        rpm = self._param_panel.flywheel_rpm
+        pitch = self._param_panel.hood_pitch_deg
+
+        if rpm is None or pitch is None:
+            self._log_panel.warning("Set flywheel RPM and hood pitch to simulate trajectory")
+            return
+
+        config = self._param_panel.config
+
+        self._log_panel.info(f"Simulating trajectory: RPM={rpm:.0f}, Pitch={pitch:.1f}deg")
+
+        # Check if we have calibration data
+        calibration = self._param_panel.launcher_calibration
+
+        if calibration is not None:
+            self._log_panel.info("  Using calibrated parameters")
+            launcher_params = calibration.launcher
+            aero_params = calibration.aero
+        else:
+            # Use defaults from config
+            launcher_params = LauncherParams(
+                flywheel_diameter_m=config.launcher.flywheel_diameter_m,
+                velocity_efficiency=config.launcher.default_velocity_efficiency,
+                spin_transfer=config.launcher.default_spin_transfer,
+                exit_height_m=config.launcher.exit_height_m,
+            )
+            aero_params = AeroParams(
+                diameter_m=config.ball.diameter_m,
+                mass_kg=config.aero.ball_mass_kg,
+                drag_coefficient=config.aero.default_drag_coefficient,
+                magnus_coefficient=config.aero.default_magnus_coefficient,
+                gravity=config.physics.gravity,
+            )
+
+        launcher = LauncherModel(
+            launcher_params,
+            ball_diameter_m=config.ball.diameter_m,
+            ball_mass_kg=config.aero.ball_mass_kg,
+        )
+
+        # Get launch state
+        launch_state = launcher.predict(rpm, pitch, azimuth_deg=0.0)
+
+        self._log_panel.info(f"  Launch speed: {launch_state.speed:.2f} m/s")
+        self._log_panel.info(f"  Launch angle: {launch_state.pitch_deg:.1f} deg")
+        self._log_panel.info(f"  Spin rate: {launch_state.spin_rpm:.0f} RPM")
+        self._log_panel.debug(f"  Cd={aero_params.drag_coefficient:.3f}, Cm={aero_params.magnus_coefficient:.3f}")
+
+        # Simulate trajectory
+        simulator = AeroSimulator(aero_params)
+
+        try:
+            times, positions = simulator.simulate(
+                launch_state.position,
+                launch_state.velocity,
+                launch_state.spin,
+                t_span=(0, 3.0),  # 3 seconds max
+                max_step=0.01,
+            )
+
+            # Filter to only show until ball hits ground (z < 0)
+            above_ground = positions[:, 2] >= 0
+            if not np.all(above_ground):
+                # Find first ground crossing
+                first_below = np.argmax(~above_ground)
+                if first_below > 0:
+                    positions = positions[:first_below + 1]
+                    times = times[:first_below + 1]
+
+            self._log_panel.success(f"  Simulated {len(times)} points, {times[-1]:.2f}s flight")
+            self._log_panel.info(f"  Landing at: ({positions[-1, 0]:.2f}, {positions[-1, 1]:.2f}, {positions[-1, 2]:.2f}) m")
+
+            # Display in 3D view
+            self._trajectory_3d.set_simulated_trajectory(positions)
+
+            # Calculate simulated range
+            sim_range = np.sqrt(positions[-1, 0]**2 + positions[-1, 1]**2)
+
+            # Get actual range if we have trajectory analysis
+            actual_range = None
+            if self._analysis is not None and self._analysis.horizontal_range_m is not None:
+                actual_range = self._analysis.horizontal_range_m
+
+            # Update results panel with simulation comparison
+            self._results_panel.set_simulation_comparison(
+                sim_speed=launch_state.speed,
+                sim_angle=launch_state.pitch_deg,
+                sim_range=sim_range,
+                actual_range=actual_range,
+            )
+
+        except Exception as e:
+            self._log_panel.error(f"Simulation failed: {e}")
+
+    def _run_joint_calibration(self) -> None:
+        """Run joint calibration on multiple trajectory JSONs."""
+        # Ask user to select trajectory JSON files
+        files, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Select Trajectory JSONs for Calibration",
+            "",
+            "JSON Files (*.json);;All Files (*)",
+        )
+
+        if not files:
+            return
+
+        if len(files) < 2:
+            self._log_panel.warning("Need at least 2 trajectory files for joint calibration")
+            return
+
+        self._log_panel.info(f"Running joint calibration on {len(files)} trajectories...")
+
+        # Get config for ball parameters
+        config = self._param_panel.config
+
+        # Create calibration manager
+        manager = CalibrationManager()
+        manager.state.aero.diameter_m = config.ball.diameter_m
+        manager.state.aero.mass_kg = config.aero.ball_mass_kg
+        manager.state.launcher.flywheel_diameter_m = config.launcher.flywheel_diameter_m
+
+        # Load trajectory JSONs
+        loaded = 0
+        shots_without_rpm = []
+        for json_path in files:
+            record = manager.add_from_json(json_path)
+            if record is not None:
+                if record.flywheel_rpm is not None:
+                    self._log_panel.info(f"  Loaded: {record.shot_id} (RPM={record.flywheel_rpm:.0f})")
+                    loaded += 1
+                else:
+                    shots_without_rpm.append(record.shot_id)
+                    self._log_panel.warning(f"  {record.shot_id}: Missing flywheel_rpm in launcher_settings")
+            else:
+                self._log_panel.error(f"  Failed to load: {Path(json_path).name}")
+
+        if shots_without_rpm:
+            self._log_panel.error(
+                f"Joint calibration requires flywheel_rpm in launcher_settings. "
+                f"Missing in: {', '.join(shots_without_rpm)}"
+            )
+            return
+
+        if loaded < 2:
+            self._log_panel.error("Need at least 2 shots with launcher settings")
+            return
+
+        # Run joint calibration
+        try:
+            state = manager.fit_joint(verbose=False)
+
+            self._log_panel.success("Joint calibration complete!")
+            self._log_panel.info(f"  Drag coefficient (Cd): {state.aero.drag_coefficient:.4f}")
+            self._log_panel.info(f"  Magnus coefficient (Cm): {state.aero.magnus_coefficient:.4f}")
+            self._log_panel.info(f"  Velocity efficiency (eta): {state.launcher.velocity_efficiency:.4f}")
+            self._log_panel.info(f"  Global RMS: {state.global_residual_rms_m * 1000:.2f} mm")
+
+            # Show per-shot quality
+            for shot_id, shot in state.shots.items():
+                if shot.residual_rms_m is not None:
+                    self._log_panel.debug(
+                        f"    {shot_id}: RMS={shot.residual_rms_m * 1000:.2f}mm, "
+                        f"R²={shot.r_squared:.6f}"
+                    )
+
+            # Ask user where to save
+            save_path, _ = QFileDialog.getSaveFileName(
+                self,
+                "Save Calibration",
+                "launcher_calibration.json",
+                "JSON Files (*.json)",
+            )
+
+            if save_path:
+                manager.save(save_path)
+                self._log_panel.success(f"Saved calibration to: {Path(save_path).name}")
+
+                # Offer to load the calibration
+                reply = QMessageBox.question(
+                    self,
+                    "Load Calibration?",
+                    "Do you want to load the new calibration for simulation?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                )
+                if reply == QMessageBox.StandardButton.Yes:
+                    self._param_panel._launcher_calibration = state
+                    self._param_panel._launcher_calibration_path = save_path
+                    self._param_panel._launcher_calib_label.setText(Path(save_path).name)
+                    self._param_panel._launcher_calib_label.setStyleSheet(
+                        f"color: {COLORS['success']}; font-size: 10px;"
+                    )
+                    self._param_panel._default_cd.setValue(state.aero.drag_coefficient)
+                    self._param_panel._default_cm.setValue(state.aero.magnus_coefficient)
+                    self._log_panel.success("Calibration loaded")
+
+        except ValueError as e:
+            self._log_panel.error(f"Calibration failed: {e}")
+        except Exception as e:
+            self._log_panel.error(f"Calibration error: {e}")
+            import traceback
+            self._log_panel.debug(traceback.format_exc())
 
     def closeEvent(self, event) -> None:
         """Handle window close."""

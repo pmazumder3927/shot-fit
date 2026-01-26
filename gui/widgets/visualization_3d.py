@@ -16,6 +16,7 @@ from PyQt6.QtWidgets import (
 
 from gui.theme import COLORS
 from physics.parabola import FittedTrajectory
+from physics.aerodynamics import AeroFittedTrajectory
 
 # Lazy import for pyqtgraph OpenGL - defer until actually needed
 pg = None
@@ -50,6 +51,8 @@ class Trajectory3DWidget(QWidget):
 
         self._raw_positions: Optional[np.ndarray] = None
         self._fitted_trajectory: Optional[FittedTrajectory] = None
+        self._simulated_positions: Optional[np.ndarray] = None  # Predicted trajectory
+        self._aero_trajectory: Optional[AeroFittedTrajectory] = None  # Aero fit
         self._current_time: float = 0.0
         self._gl_widget = None
 
@@ -116,9 +119,20 @@ class Trajectory3DWidget(QWidget):
             self._show_fitted = QCheckBox("Fitted curve")
             self._show_apex = QCheckBox("Apex")
             self._show_tags = QCheckBox("Tags")
+            self._show_simulated = QCheckBox("Simulated")
+            self._show_aero = QCheckBox("Aero Fit")
             self._gl_initialized = False
             self._gl_container = None
             self._gl_container_layout = None
+            # Initialize plot items as None
+            self._raw_scatter = None
+            self._fitted_line = None
+            self._simulated_line = None
+            self._aero_line = None
+            self._current_marker = None
+            self._apex_marker = None
+            self._tag_markers = None
+            self._highlight_marker = None
             return
 
         # 3D view - defer actual OpenGL creation to avoid startup crashes
@@ -134,6 +148,8 @@ class Trajectory3DWidget(QWidget):
         # Plot items (will be created when data is set)
         self._raw_scatter = None
         self._fitted_line = None
+        self._simulated_line = None  # Predicted trajectory line
+        self._aero_line = None  # Aerodynamic fit line
         self._current_marker = None
         self._apex_marker = None
         self._tag_markers = None  # AprilTag position markers
@@ -141,6 +157,8 @@ class Trajectory3DWidget(QWidget):
         # Store numpy arrays to prevent garbage collection while GL uses them
         self._raw_colors = None
         self._fitted_line_positions = None
+        self._simulated_line_positions = None
+        self._aero_line_positions = None
         self._apex_marker_pos = None
         self._current_marker_pos = None
         self._tag_positions_array = None
@@ -173,6 +191,18 @@ class Trajectory3DWidget(QWidget):
         self._show_tags.setChecked(True)
         self._show_tags.stateChanged.connect(self._update_visibility)
         options_layout.addWidget(self._show_tags)
+
+        self._show_simulated = QCheckBox("Simulated")
+        self._show_simulated.setChecked(True)
+        self._show_simulated.setToolTip("Show predicted trajectory from launcher settings")
+        self._show_simulated.stateChanged.connect(self._update_visibility)
+        options_layout.addWidget(self._show_simulated)
+
+        self._show_aero = QCheckBox("Aero Fit")
+        self._show_aero.setChecked(True)
+        self._show_aero.setToolTip("Show aerodynamic fitted trajectory")
+        self._show_aero.stateChanged.connect(self._update_visibility)
+        options_layout.addWidget(self._show_aero)
 
         options_layout.addStretch()
 
@@ -394,6 +424,92 @@ class Trajectory3DWidget(QWidget):
         self._gl_widget.addItem(self._tag_markers)
         self._tag_markers.setVisible(self._show_tags.isChecked())
 
+    def set_simulated_trajectory(
+        self,
+        positions: np.ndarray,
+    ) -> None:
+        """Set simulated/predicted trajectory.
+
+        Args:
+            positions: Nx3 array of predicted positions
+        """
+        self._simulated_positions = positions.copy() if positions is not None else None
+
+        if self._gl_widget is None or not HAS_OPENGL:
+            return
+
+        # Remove old line
+        if self._simulated_line is not None:
+            self._gl_widget.removeItem(self._simulated_line)
+            self._simulated_line = None
+
+        if positions is None or len(positions) == 0:
+            self._simulated_line_positions = None
+            return
+
+        # Store array to prevent garbage collection
+        self._simulated_line_positions = positions.copy()
+
+        # Create simulated line (orange/yellow dashed appearance via segments)
+        self._simulated_line = gl.GLLinePlotItem(
+            pos=self._simulated_line_positions,
+            color=(1.0, 0.65, 0.0, 0.9),  # Orange
+            width=2.5,
+        )
+        self._gl_widget.addItem(self._simulated_line)
+        self._simulated_line.setVisible(self._show_simulated.isChecked())
+
+    def set_aero_trajectory(
+        self,
+        aero_trajectory: AeroFittedTrajectory,
+        num_points: int = 200,
+    ) -> None:
+        """Set aerodynamic fitted trajectory.
+
+        Args:
+            aero_trajectory: Aerodynamic fitted trajectory
+            num_points: Number of points to generate for the curve
+        """
+        self._aero_trajectory = aero_trajectory
+
+        if self._gl_widget is None or not HAS_OPENGL:
+            return
+
+        # Remove old line
+        if self._aero_line is not None:
+            self._gl_widget.removeItem(self._aero_line)
+            self._aero_line = None
+
+        if aero_trajectory is None:
+            self._aero_line_positions = None
+            return
+
+        # Generate trajectory points using the aero simulator
+        from physics.aerodynamics import AeroSimulator
+
+        simulator = AeroSimulator(aero_trajectory.aero_params)
+        t_start, t_end = aero_trajectory.time_range
+        times = np.linspace(t_start, t_end * 1.2, num_points)
+
+        positions = simulator.simulate_at_times(
+            aero_trajectory.initial_position,
+            aero_trajectory.initial_velocity,
+            aero_trajectory.spin_vector,
+            times,
+        )
+
+        # Store array to prevent garbage collection
+        self._aero_line_positions = positions.copy()
+
+        # Create aero line (green)
+        self._aero_line = gl.GLLinePlotItem(
+            pos=self._aero_line_positions,
+            color=(0.2, 0.9, 0.4, 0.9),  # Green
+            width=2.5,
+        )
+        self._gl_widget.addItem(self._aero_line)
+        self._aero_line.setVisible(self._show_aero.isChecked())
+
     def set_current_time(self, time: float) -> None:
         """Update current time marker.
 
@@ -474,6 +590,10 @@ class Trajectory3DWidget(QWidget):
             self._apex_marker.setVisible(self._show_apex.isChecked())
         if self._tag_markers is not None:
             self._tag_markers.setVisible(self._show_tags.isChecked())
+        if self._simulated_line is not None:
+            self._simulated_line.setVisible(self._show_simulated.isChecked())
+        if self._aero_line is not None:
+            self._aero_line.setVisible(self._show_aero.isChecked())
 
     def _on_view_changed(self, index: int) -> None:
         """Handle view preset change."""
@@ -529,12 +649,16 @@ class Trajectory3DWidget(QWidget):
         """Clear all data from the view."""
         self._raw_positions = None
         self._fitted_trajectory = None
+        self._simulated_positions = None
+        self._aero_trajectory = None
         self._frame_indices = None
         self._highlighted_frame = -1
 
         # Clear stored arrays
         self._raw_colors = None
         self._fitted_line_positions = None
+        self._simulated_line_positions = None
+        self._aero_line_positions = None
         self._apex_marker_pos = None
         self._current_marker_pos = None
         self._tag_positions_array = None
@@ -550,6 +674,14 @@ class Trajectory3DWidget(QWidget):
         if self._fitted_line is not None:
             self._gl_widget.removeItem(self._fitted_line)
             self._fitted_line = None
+
+        if self._simulated_line is not None:
+            self._gl_widget.removeItem(self._simulated_line)
+            self._simulated_line = None
+
+        if self._aero_line is not None:
+            self._gl_widget.removeItem(self._aero_line)
+            self._aero_line = None
 
         if self._current_marker is not None:
             self._gl_widget.removeItem(self._current_marker)

@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import (
 )
 
 from gui.theme import COLORS
-from config import Config, BallConfig, AprilTagConfig, PhysicsConfig
+from config import Config, BallConfig, AprilTagConfig, PhysicsConfig, AeroConfig, LauncherConfig
 
 
 class CollapsibleSection(QWidget):
@@ -121,12 +121,16 @@ class ParameterPanel(QWidget):
     parameters_changed = pyqtSignal()
     calibration_loaded = pyqtSignal(str)
     process_requested = pyqtSignal()
+    simulate_requested = pyqtSignal()  # Request trajectory simulation from launcher settings
+    joint_calibration_requested = pyqtSignal()  # Request joint calibration from multiple shots
 
     def __init__(self, parent: Optional[QWidget] = None):
         super().__init__(parent)
 
         self._config = Config()
         self._calibration_path: Optional[str] = None
+        self._launcher_calibration_path: Optional[str] = None
+        self._launcher_calibration = None  # CalibrationState
 
         self._setup_ui()
 
@@ -168,6 +172,12 @@ class ParameterPanel(QWidget):
 
         # Physics section
         self._add_physics_section(layout)
+
+        # Aerodynamics section
+        self._add_aero_section(layout)
+
+        # Launcher section
+        self._add_launcher_section(layout)
 
         # Visualization section
         self._add_visualization_section(layout)
@@ -445,6 +455,216 @@ class ParameterPanel(QWidget):
 
         layout.addWidget(section)
 
+    def _add_aero_section(self, layout: QVBoxLayout) -> None:
+        """Add aerodynamics settings section."""
+        section = CollapsibleSection("Aerodynamics")
+
+        # Use aero model checkbox
+        self._use_aero_model = QCheckBox("Use aerodynamic model (drag + Magnus)")
+        self._use_aero_model.setChecked(False)
+        self._use_aero_model.setToolTip(
+            "Enable drag and Magnus (spin) effects in trajectory fitting.\n"
+            "More accurate but slower than vacuum parabola fitting."
+        )
+        self._use_aero_model.stateChanged.connect(self._on_aero_toggled)
+        section.add_widget(self._use_aero_model)
+
+        # Ball mass
+        row = ParameterRow("Ball Mass", "Ball mass in kg")
+        self._ball_mass = QDoubleSpinBox()
+        self._ball_mass.setRange(0.05, 2.0)
+        self._ball_mass.setSingleStep(0.01)
+        self._ball_mass.setValue(self._config.aero.ball_mass_kg)
+        self._ball_mass.setSuffix(" kg")
+        self._ball_mass.setEnabled(False)
+        self._ball_mass.valueChanged.connect(self._on_param_changed)
+        row.add_control(self._ball_mass)
+        section.add_widget(row)
+
+        # Default drag coefficient
+        row = ParameterRow("Default Cd", "Initial drag coefficient guess")
+        self._default_cd = QDoubleSpinBox()
+        self._default_cd.setRange(0.1, 1.0)
+        self._default_cd.setSingleStep(0.05)
+        self._default_cd.setValue(self._config.aero.default_drag_coefficient)
+        self._default_cd.setEnabled(False)
+        self._default_cd.valueChanged.connect(self._on_param_changed)
+        row.add_control(self._default_cd)
+        section.add_widget(row)
+
+        # Default Magnus coefficient
+        row = ParameterRow("Default Cm", "Initial Magnus coefficient guess")
+        self._default_cm = QDoubleSpinBox()
+        self._default_cm.setRange(0.0, 1.0)
+        self._default_cm.setSingleStep(0.05)
+        self._default_cm.setValue(self._config.aero.default_magnus_coefficient)
+        self._default_cm.setEnabled(False)
+        self._default_cm.valueChanged.connect(self._on_param_changed)
+        row.add_control(self._default_cm)
+        section.add_widget(row)
+
+        # Fit options
+        self._fit_drag = QCheckBox("Fit drag coefficient")
+        self._fit_drag.setChecked(True)
+        self._fit_drag.setEnabled(False)
+        self._fit_drag.stateChanged.connect(self._on_param_changed)
+        section.add_widget(self._fit_drag)
+
+        self._fit_magnus = QCheckBox("Fit Magnus coefficient")
+        self._fit_magnus.setChecked(True)
+        self._fit_magnus.setEnabled(False)
+        self._fit_magnus.stateChanged.connect(self._on_param_changed)
+        section.add_widget(self._fit_magnus)
+
+        self._fit_spin = QCheckBox("Fit spin rate")
+        self._fit_spin.setChecked(True)
+        self._fit_spin.setEnabled(False)
+        self._fit_spin.stateChanged.connect(self._on_param_changed)
+        section.add_widget(self._fit_spin)
+
+        layout.addWidget(section)
+
+    def _add_launcher_section(self, layout: QVBoxLayout) -> None:
+        """Add launcher settings section."""
+        section = CollapsibleSection("Launcher Settings")
+
+        # Info label
+        info = QLabel("Optional: Record launcher settings for calibration")
+        info.setStyleSheet(f"color: {COLORS['text_muted']}; font-size: 10px;")
+        section.add_widget(info)
+
+        # Calibration file row
+        cal_row = QHBoxLayout()
+        self._launcher_calib_label = QLabel("No calibration")
+        self._launcher_calib_label.setStyleSheet(f"color: {COLORS['text_muted']}; font-size: 10px;")
+        cal_row.addWidget(self._launcher_calib_label, 1)
+
+        load_cal_btn = QPushButton("Load Cal...")
+        load_cal_btn.setProperty("class", "secondary")
+        load_cal_btn.setFixedWidth(70)
+        load_cal_btn.setToolTip("Load calibration file with tuned launcher parameters")
+        load_cal_btn.clicked.connect(self._load_launcher_calibration)
+        cal_row.addWidget(load_cal_btn)
+        section.add_layout(cal_row)
+
+        # Flywheel RPM
+        row = ParameterRow("Flywheel RPM", "Flywheel rotation speed")
+        self._flywheel_rpm = QDoubleSpinBox()
+        self._flywheel_rpm.setRange(0, 10000)
+        self._flywheel_rpm.setSingleStep(100)
+        self._flywheel_rpm.setValue(0)
+        self._flywheel_rpm.setSpecialValueText("Not set")
+        self._flywheel_rpm.valueChanged.connect(self._on_param_changed)
+        row.add_control(self._flywheel_rpm)
+        section.add_widget(row)
+
+        # Flywheel diameter
+        row = ParameterRow("Flywheel Dia.", "Flywheel diameter")
+        self._flywheel_diameter = QDoubleSpinBox()
+        self._flywheel_diameter.setRange(0.02, 0.3)
+        self._flywheel_diameter.setSingleStep(0.01)
+        self._flywheel_diameter.setValue(self._config.launcher.flywheel_diameter_m)
+        self._flywheel_diameter.setSuffix(" m")
+        self._flywheel_diameter.valueChanged.connect(self._on_param_changed)
+        row.add_control(self._flywheel_diameter)
+        section.add_widget(row)
+
+        # Hood pitch
+        row = ParameterRow("Hood Pitch", "Hood angle above horizontal")
+        self._hood_pitch = QDoubleSpinBox()
+        self._hood_pitch.setRange(0, 90)
+        self._hood_pitch.setSingleStep(1)
+        self._hood_pitch.setValue(0)
+        self._hood_pitch.setSuffix("°")
+        self._hood_pitch.setSpecialValueText("Not set")
+        self._hood_pitch.valueChanged.connect(self._on_param_changed)
+        row.add_control(self._hood_pitch)
+        section.add_widget(row)
+
+        # Save with export checkbox
+        self._save_launcher = QCheckBox("Include in JSON export")
+        self._save_launcher.setChecked(True)
+        self._save_launcher.setToolTip("Save launcher settings in exported JSON for calibration")
+        section.add_widget(self._save_launcher)
+
+        # Simulate button
+        self._simulate_btn = QPushButton("Simulate Trajectory")
+        self._simulate_btn.setProperty("class", "secondary")
+        self._simulate_btn.setToolTip(
+            "Generate predicted trajectory from launcher settings.\n"
+            "Requires flywheel RPM and hood pitch to be set."
+        )
+        self._simulate_btn.clicked.connect(self._on_simulate_clicked)
+        section.add_widget(self._simulate_btn)
+
+        # Joint calibration button
+        self._joint_calib_btn = QPushButton("Run Joint Calibration")
+        self._joint_calib_btn.setProperty("class", "secondary")
+        self._joint_calib_btn.setToolTip(
+            "Fit Cd, Cm, and velocity efficiency jointly across multiple shots.\n"
+            "Requires loading trajectory JSONs with launcher settings.\n"
+            "This breaks the Cd/Cm correlation problem for accurate calibration."
+        )
+        self._joint_calib_btn.clicked.connect(self._on_joint_calibration_clicked)
+        section.add_widget(self._joint_calib_btn)
+
+        layout.addWidget(section)
+
+    def _on_aero_toggled(self) -> None:
+        """Handle aerodynamic model toggle."""
+        enabled = self._use_aero_model.isChecked()
+        self._ball_mass.setEnabled(enabled)
+        self._default_cd.setEnabled(enabled)
+        self._default_cm.setEnabled(enabled)
+        self._fit_drag.setEnabled(enabled)
+        self._fit_magnus.setEnabled(enabled)
+        self._fit_spin.setEnabled(enabled)
+        self._on_param_changed()
+
+    def _on_simulate_clicked(self) -> None:
+        """Handle simulate button click."""
+        self.simulate_requested.emit()
+
+    def _on_joint_calibration_clicked(self) -> None:
+        """Handle joint calibration button click."""
+        self.joint_calibration_requested.emit()
+
+    def _load_launcher_calibration(self) -> None:
+        """Load launcher calibration file."""
+        from physics.calibration import CalibrationState
+
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Open Launcher Calibration",
+            "",
+            "JSON Files (*.json);;All Files (*)",
+        )
+        if path:
+            try:
+                self._launcher_calibration = CalibrationState.load(path)
+                self._launcher_calibration_path = path
+
+                # Update UI with calibrated values
+                aero = self._launcher_calibration.aero
+                launcher = self._launcher_calibration.launcher
+
+                # Update aero defaults
+                self._default_cd.setValue(aero.drag_coefficient)
+                self._default_cm.setValue(aero.magnus_coefficient)
+
+                # Update launcher defaults
+                self._flywheel_diameter.setValue(launcher.flywheel_diameter_m)
+
+                # Update label
+                from pathlib import Path
+                self._launcher_calib_label.setText(Path(path).name)
+                self._launcher_calib_label.setStyleSheet(f"color: {COLORS['success']}; font-size: 10px;")
+
+            except Exception as e:
+                self._launcher_calib_label.setText(f"Error: {e}")
+                self._launcher_calib_label.setStyleSheet(f"color: {COLORS['error']}; font-size: 10px;")
+                self._launcher_calibration = None
+
     def _add_visualization_section(self, layout: QVBoxLayout) -> None:
         """Add visualization settings section."""
         section = CollapsibleSection("Visualization")
@@ -596,6 +816,18 @@ class ParameterPanel(QWidget):
         self._config.physics.min_points_for_fit = self._min_points.value()
         self._config.physics.slowmo_factor = self._slowmo_factor.value()
 
+        # Aero config
+        self._config.aero.use_aero_model = self._use_aero_model.isChecked()
+        self._config.aero.ball_mass_kg = self._ball_mass.value()
+        self._config.aero.default_drag_coefficient = self._default_cd.value()
+        self._config.aero.default_magnus_coefficient = self._default_cm.value()
+        self._config.aero.fit_drag = self._fit_drag.isChecked()
+        self._config.aero.fit_magnus = self._fit_magnus.isChecked()
+        self._config.aero.fit_spin = self._fit_spin.isChecked()
+
+        # Launcher config
+        self._config.launcher.flywheel_diameter_m = self._flywheel_diameter.value()
+
     @property
     def config(self) -> Config:
         """Get current configuration."""
@@ -677,6 +909,50 @@ class ParameterPanel(QWidget):
     def slowmo_factor(self) -> float:
         """Get the current slow-motion factor."""
         return self._slowmo_factor.value()
+
+    @property
+    def use_aero_model(self) -> bool:
+        """Get whether to use aerodynamic model."""
+        return self._use_aero_model.isChecked()
+
+    @property
+    def flywheel_rpm(self) -> Optional[float]:
+        """Get flywheel RPM if set, None otherwise."""
+        val = self._flywheel_rpm.value()
+        return val if val > 0 else None
+
+    @property
+    def hood_pitch_deg(self) -> Optional[float]:
+        """Get hood pitch if set, None otherwise."""
+        val = self._hood_pitch.value()
+        return val if val > 0 else None
+
+    @property
+    def save_launcher_settings(self) -> bool:
+        """Get whether to save launcher settings in export."""
+        return self._save_launcher.isChecked()
+
+    def get_launcher_settings(self) -> Optional[dict]:
+        """Get launcher settings dict if any are set, None otherwise."""
+        if not self._save_launcher.isChecked():
+            return None
+
+        rpm = self.flywheel_rpm
+        pitch = self.hood_pitch_deg
+
+        if rpm is None and pitch is None:
+            return None
+
+        return {
+            "flywheel_rpm": rpm,
+            "flywheel_diameter_m": self._flywheel_diameter.value(),
+            "hood_pitch_deg": pitch,
+        }
+
+    @property
+    def launcher_calibration(self):
+        """Get loaded launcher calibration state, or None if not loaded."""
+        return self._launcher_calibration
 
     def set_hsv_from_color(
         self,
